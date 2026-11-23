@@ -269,6 +269,8 @@ class BaseEnvCfg:
 
     scene: BaseSceneCfg = BaseSceneCfg()
     stack: bool = False
+    shared_scenery: bool = False
+    """Spawn the main scenery once in world coordinates so all environments can collide with it."""
     num_envs: int | None = None
     spacing: float | None = None
 
@@ -913,17 +915,22 @@ class BaseEnvCfg:
             )
 
         # Update prim path
-        _use_stacked = self.stack or isinstance(scenery.asset_cfg, TerrainImporterCfg)
-        _base_prim_path = prim_path_stacked if _use_stacked else prim_path
+        use_world_path = (
+            self.shared_scenery
+            or self.stack
+            or isinstance(scenery.asset_cfg, TerrainImporterCfg)
+        )
         # The stacked path stays concrete. Isaac Lab `release/3.0.0` at
         # `fdc650c8` plans shared (global) assets too and copies each one to
         # its declared path; a `.*` leaf, which the earlier stage-time
         # `spawn_multi_asset` needed, becomes a literal Sdf path there and
         # every stacked task failed with "Cannot create prim at path ''".
-        scenery.asset_cfg.prim_path = _base_prim_path
+        scenery.asset_cfg.prim_path = prim_path_stacked if use_world_path else prim_path
 
         # Add to the scene
         scenery.asset_cfg = scenery.as_asset_base_cfg()  # type: ignore[misc]
+        if self.shared_scenery:
+            scenery.asset_cfg.collision_group = -1
         self.scene.scenery = scenery.asset_cfg
 
         # Store the updated config in an internal state

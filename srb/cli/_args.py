@@ -227,7 +227,7 @@ def add_interface_args(
         "--snapshot",
         dest="snapshot_path",
         help=(
-            "Capture one rendered PNG to this path after the initial reset "
+            "Capture a rendered PNG to this path after the initial reset "
             "(which settles and, if env.particles_freeze=true, freezes "
             "particles), then exit. Implies --enable_cameras; add --headless "
             "for offscreen capture. Frame via env.viewer.eye / env.viewer.lookat."
@@ -236,12 +236,22 @@ def add_interface_args(
         default=None,
     )
     snapshot_group.add_argument(
+        "--snapshot-count",
+        help=(
+            "Number of views to capture around the viewer's look-at point at "
+            "the same simulation state (default: 1). With multiple views, "
+            "append a zero-based index to each output name. Needs --snapshot."
+        ),
+        type=_positive_int_arg,
+        default=None,
+    )
+    snapshot_group.add_argument(
         "--snapshot-warmup",
         "--snapshot_warmup",
         dest="snapshot_warmup",
         help=(
-            "Number of render passes (no physics stepping) before the "
-            "snapshot is grabbed, to let path-traced / anti-aliased "
+            "Number of render passes (no physics stepping) before "
+            "each snapshot is grabbed, to let path-traced / anti-aliased "
             "accumulation converge. Needs --snapshot (default: 16)."
         ),
         type=_nonnegative_int_arg,
@@ -259,6 +269,22 @@ def add_interface_args(
         ),
         type=_nonnegative_int_arg,
         default=None,
+    )
+    snapshot_group.add_argument(
+        "--snapshot-pose",
+        help=(
+            "Save robot root-link ground truth and camera calibration alongside "
+            "the snapshot as <name>.pose.json. Needs --snapshot."
+        ),
+        action="store_true",
+    )
+    snapshot_group.add_argument(
+        "--snapshot-skeleton",
+        help=(
+            "Save a ShousuoDog skeleton overlay as <name>.skeleton.png "
+            "using the same snapshot frame. Needs --snapshot."
+        ),
+        action="store_true",
     )
 
     performance_group = parser.add_argument_group("Performance")

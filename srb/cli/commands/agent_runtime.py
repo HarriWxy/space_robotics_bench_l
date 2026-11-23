@@ -501,12 +501,22 @@ def _run_agent_with_env(
         )
 
     snapshot_path = kwargs.pop("snapshot_path", None)
+    snapshot_count = kwargs.pop("snapshot_count", None)
     snapshot_warmup = kwargs.pop("snapshot_warmup", None)
     snapshot_settle = kwargs.pop("snapshot_settle", None)
+    snapshot_pose = kwargs.pop("snapshot_pose", False)
+    snapshot_skeleton = kwargs.pop("snapshot_skeleton", False)
     if not snapshot_path and (
         snapshot_warmup is not None or snapshot_settle is not None
     ):
         _raise_invalid_input("--snapshot-warmup and --snapshot-settle need --snapshot")
+    if snapshot_pose and not snapshot_path:
+        _raise_invalid_input("--snapshot-pose needs --snapshot")
+    if snapshot_skeleton and not snapshot_path:
+        _raise_invalid_input("--snapshot-skeleton needs --snapshot")
+    if snapshot_count is not None and not snapshot_path:
+        _raise_invalid_input("--snapshot-count needs --snapshot")
+    snapshot_count = 1 if snapshot_count is None else snapshot_count
     snapshot_warmup = 16 if snapshot_warmup is None else snapshot_warmup
     snapshot_settle = 0 if snapshot_settle is None else snapshot_settle
 
@@ -768,7 +778,13 @@ def _run_agent_with_env(
             getattr(env_cfg, "particles", False),
         )
 
-        if snapshot_path:
+        # Annotated and batch captures use the configured publication path so
+        # RTX can see the settled articulation state on PhysX GPU.
+        if (
+            snapshot_path
+            and snapshot_count == 1
+            and not (snapshot_pose or snapshot_skeleton)
+        ):
             env_cfg.sim.use_fabric = False
 
         if record_events:
@@ -818,7 +834,10 @@ def _run_agent_with_env(
                     env,
                     launcher.app,
                     snapshot_path,
+                    count=snapshot_count,
                     warmup=snapshot_warmup,
+                    export_pose=snapshot_pose,
+                    export_skeleton=snapshot_skeleton,
                 )
             finally:
                 env.close()
@@ -1074,7 +1093,18 @@ def _settle_robots(env, sim_app, *, steps: int) -> None:
     logging.info("Robots settled.")
 
 
-def _capture_snapshot(env, sim_app, out_path: str, *, warmup: int = 16) -> None:
+def _capture_snapshot(
+    env,
+    sim_app,
+    out_path: str,
+    *,
+    count: int = 1,
+    warmup: int = 16,
+    export_pose: bool = False,
+    export_skeleton: bool = False,
+) -> None:
+    from math import cos, sin, tau
+
     import numpy as np
     import omni.replicator.core as rep
     import omni.usd
@@ -1104,37 +1134,93 @@ def _capture_snapshot(env, sim_app, out_path: str, *, warmup: int = 16) -> None:
 
     from srb.utils.spatial import pick_camera_up
 
-    up = pick_camera_up(eye, lookat, preferred_up=(0.0, 0.0, 1.0))
-    look_at = Gf.Matrix4d()
-    look_at.SetLookAt(Gf.Vec3d(*eye), Gf.Vec3d(*lookat), Gf.Vec3d(*up))
-    xf_op.Set(look_at.GetInverse())
+    output = Path(out_path).expanduser().resolve()
+    target = Gf.Vec3d(*lookat)
+    dx, dy = eye[0] - lookat[0], eye[1] - lookat[1]
 
     rp = rep.create.render_product(cam.GetPath().pathString, (width, height))
     rgb_annot = rep.AnnotatorRegistry.get_annotator("rgb")
     rgb_annot.attach([rp])
-
-    update_app_without_physics(sim_app, max(int(warmup), 1))
-    frame = rgb_annot.get_data()
-
-    if frame is None or getattr(frame, "size", 0) == 0:
-        raise RuntimeError(
-            "RGB annotator returned no data — snapshot capture needs "
-            "--enable_cameras (camera rendering active)."
-        )
-
-    arr = np.asarray(frame)
-    if arr.ndim == 3 and arr.shape[-1] >= 3:
-        arr = arr[..., :3]
-
-    out = Path(out_path).expanduser().resolve()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(arr.astype("uint8")).save(out.as_posix())
-    logging.info(f"Saved snapshot ({width}x{height}) to {out}")
+    camera_annot = None
+    if export_pose or export_skeleton:
+        camera_annot = rep.AnnotatorRegistry.get_annotator("camera_params")
+        camera_annot.attach([rp])
 
     try:
-        rgb_annot.detach([rp])
-    except Exception as exc:  # noqa: BLE001
-        logging.debug("RGB annotator detach cleanup failed: %s", exc)
+        # Publish the final PhysX link transforms after no-render settling,
+        # before freezing physics and letting the camera accumulate samples.
+        unwrapped.sim.forward()
+        for index in range(count):
+            angle = tau * index / count
+            view_eye = (
+                lookat[0] + dx * cos(angle) - dy * sin(angle),
+                lookat[1] + dx * sin(angle) + dy * cos(angle),
+                eye[2],
+            )
+            up = pick_camera_up(view_eye, lookat, preferred_up=(0.0, 0.0, 1.0))
+            view = Gf.Matrix4d()
+            view.SetLookAt(Gf.Vec3d(*view_eye), target, Gf.Vec3d(*up))
+            xf_op.Set(view.GetInverse())
+            update_app_without_physics(sim_app, max(int(warmup), 1))
+            frame = rgb_annot.get_data()
+            if frame is None or getattr(frame, "size", 0) == 0:
+                raise RuntimeError(
+                    "RGB annotator returned no data — snapshot capture needs "
+                    "--enable_cameras (camera rendering active)."
+                )
+            arr = np.asarray(frame)
+            if arr.ndim == 3 and arr.shape[-1] >= 3:
+                arr = arr[..., :3]
+
+            image = Image.fromarray(arr.astype("uint8"))
+            out = output
+            if count > 1:
+                out = output.with_name(f"{output.stem}_{index:06d}{output.suffix}")
+            pose_json = None
+            skeleton_image = None
+            if camera_annot is not None:
+                from srb.cli.commands.agent_snapshot_pose import (
+                    snapshot_camera_calibration,
+                    snapshot_pose_json,
+                )
+
+                camera_from_world, intrinsics = snapshot_camera_calibration(
+                    camera_annot.get_data(), arr.shape[:2]
+                )
+                if export_pose:
+                    pose_json = snapshot_pose_json(
+                        unwrapped.scene,
+                        out.name,
+                        arr.shape[:2],
+                        camera_from_world,
+                        intrinsics,
+                    )
+                if export_skeleton:
+                    from srb.cli.commands.agent_snapshot_skeleton import (
+                        draw_shousuo_skeleton,
+                    )
+
+                    skeleton_image = draw_shousuo_skeleton(
+                        image, unwrapped.scene, camera_from_world, intrinsics
+                    )
+            out.parent.mkdir(parents=True, exist_ok=True)
+            image.save(out)
+            logging.info(f"Saved snapshot ({width}x{height}) to {out}")
+            if pose_json is not None:
+                pose_path = out.with_suffix(".pose.json")
+                pose_path.write_text(pose_json, encoding="utf-8")
+                logging.info(f"Saved snapshot pose ground truth to {pose_path}")
+            if skeleton_image is not None:
+                skeleton_path = out.with_suffix(".skeleton.png")
+                skeleton_image.save(skeleton_path)
+                logging.info(f"Saved snapshot skeleton overlay to {skeleton_path}")
+    finally:
+        for annotator in (rgb_annot, camera_annot):
+            if annotator is not None:
+                try:
+                    annotator.detach([rp])
+                except Exception as exc:  # noqa: BLE001
+                    logging.debug("Snapshot annotator detach cleanup failed: %s", exc)
 
 
 _dispatch_agent_workflow = _dispatch_cli.dispatch_agent_workflow

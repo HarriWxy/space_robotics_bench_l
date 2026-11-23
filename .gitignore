@@ -10,6 +10,10 @@ dist/
 wheels/
 *.egg-info
 
+dog/
+shousuo_dog/
+shousuo_dog*
+
 ## Virtual environments
 **/.venv/
 **/.worktrees/

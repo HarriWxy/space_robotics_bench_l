@@ -329,10 +329,6 @@ class DirectEnv(__DirectRLEnv):
             release()
             self._assembly_physics_release = None
 
-        # Author joint assemblies only after the simulator has been initialized and
-        # the first scene reset has populated the asset poses.
-        self._setup_joint_assemblies()
-
     def close(self):
         active_error = sys.exception()
         close_error: BaseException | None = None

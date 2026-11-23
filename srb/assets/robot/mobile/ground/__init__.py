@@ -9,6 +9,7 @@ from .open_source_rover import OpenSourceRover  # noqa: F401
 from .perseverance import Perseverance  # noqa: F401
 from .pragyan import Pragyan  # noqa: F401
 from .raph_rover import RaphRover  # noqa: F401
+from .shousuo_dog import ShousuoDog as ShousuoDog
 from .spot import Spot  # noqa: F401
 from .unitree import (  # noqa: F401
     RandomUnitreeQuadruped,
