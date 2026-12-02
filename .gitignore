@@ -22,7 +22,7 @@ shousuo_dog*
 .agents
 *cache
 nohup.out
-uv.lock
+# uv.lock
 .python-version
 
 
