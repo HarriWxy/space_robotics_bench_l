@@ -31,6 +31,8 @@ def draw_shousuo_skeleton(
     scene: InteractiveScene,
     camera_from_world: np.ndarray,
     intrinsics: np.ndarray,
+    *,
+    distortion: tuple[float, float, float, float, float] | None = None,
 ) -> Image:
     """Draw the ground-truth skeleton, including joints occluded in the RGB."""
     names = ["base", *(link for chain in _LEG_LINKS.values() for link in chain)]
@@ -47,9 +49,8 @@ def draw_shousuo_skeleton(
     optical = world @ camera_from_world[:3, :3].T + camera_from_world[:3, 3]
     valid = np.isfinite(optical).all(axis=-1) & (optical[..., 2] >= 0.01)
     pixels = np.full((*valid.shape, 2), np.nan)
-    projected = optical[valid] @ intrinsics.T
-    # The calibration origin is the image corner. Pillow uses pixel indices.
-    pixels[valid] = projected[:, :2] / projected[:, 2:3] - 0.5
+    optical_points = optical[valid]
+    pixels[valid] = _project_to_pixel_indices(optical_points, intrinsics, distortion)
 
     result = image.copy()
     draw = ImageDraw.Draw(result)
@@ -92,3 +93,28 @@ def draw_shousuo_skeleton(
                         stroke_fill=outline,
                     )
     return result
+
+
+def _project_to_pixel_indices(
+    optical: np.ndarray,
+    intrinsics: np.ndarray,
+    distortion: tuple[float, float, float, float, float] | None,
+) -> np.ndarray:
+    normalized = optical[:, :2] / optical[:, 2:3]
+    if distortion is None:
+        # Replicator pinhole intrinsics use the image corner as the origin.
+        return normalized @ intrinsics[:2, :2].T + intrinsics[:2, 2] - 0.5
+
+    k1, k2, p1, p2, k3 = distortion
+    x, y = normalized.T
+    radius_sq = x * x + y * y
+    radial = 1 + radius_sq * (k1 + radius_sq * (k2 + radius_sq * k3))
+    xy = x * y
+    distorted = np.column_stack(
+        (
+            x * radial + 2 * p1 * xy + p2 * (radius_sq + 2 * x * x),
+            y * radial + p1 * (radius_sq + 2 * y * y) + 2 * p2 * xy,
+        )
+    )
+    # OpenCV calibration coordinates already use pixel indices.
+    return distorted @ intrinsics[:2, :2].T + intrinsics[:2, 2]

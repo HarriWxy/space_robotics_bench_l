@@ -1,0 +1,290 @@
+"""Collect calibrated fixed-camera images of ShousuoDog on the Apollo 17 terrain."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Sequence
+from itertools import product
+from math import atan2, cos, degrees, hypot, sin, tau
+from random import Random
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from isaacsim.simulation_app import SimulationApp
+
+    from srb._typing import AnyEnv
+    from srb.cli.commands.agent_snapshot_calibration import SnapshotCalibration
+
+
+# Azimuth, elevation and directional-light intensity for each condition.
+_SUNLIGHT = (
+    (0.0, 60.0, 1361.0),
+    (120.0, 35.0, 1100.0),
+    (240.0, 20.0, 750.0),
+)
+_CAMERA_HEIGHT_M = 5.0
+_CAMERA_LOOK_Y_M = -3.47
+
+
+def _terrain_height(terrain_path: str, x: float, y: float) -> float:
+    from omni.physx import get_physx_scene_query_interface
+
+    heights: list[float] = []
+
+    def collect_hit(hit) -> bool:
+        if hit.collision == terrain_path or hit.collision.startswith(
+            terrain_path + "/"
+        ):
+            heights.append(float(hit.position[2]))
+        return True
+
+    get_physx_scene_query_interface().raycast_all(
+        (x, y, 100.0), (0.0, 0.0, -1.0), 200.0, collect_hit
+    )
+    if not heights:
+        raise RuntimeError(
+            f"No terrain hit below ({x:.3f}, {y:.3f}) at {terrain_path}."
+        )
+    return max(heights)
+
+
+def _fixed_view(env: AnyEnv) -> tuple[str, Callable[[float, float, float], None]]:
+    """Configure the dataset camera and return a setter for the existing sun."""
+    import omni.usd
+    from pxr import UsdLux
+
+    from srb.core.scene_introspection import get_scene_entity
+    from srb.utils.math import rpy_to_quat
+
+    task = env.unwrapped
+    terrain_path = task.cfg.scene.scenery.prim_path
+    camera_ground_z = _terrain_height(terrain_path, 0.0, 0.0)
+    task.cfg.viewer.origin_type = "world"
+    task.cfg.viewer.eye = (0.0, 0.0, camera_ground_z + _CAMERA_HEIGHT_M)
+    task.cfg.viewer.lookat = (0.0, _CAMERA_LOOK_Y_M, camera_ground_z)
+
+    stage = omni.usd.get_context().get_stage()
+    sun = UsdLux.DistantLight(stage.GetPrimAtPath(task.cfg.scene.sunlight.prim_path))
+    sun_view = get_scene_entity(task.scene, "sunlight")
+
+    def set_sunlight(azimuth: float, elevation: float, intensity: float) -> None:
+        sun_view.set_world_poses(
+            orientations=[rpy_to_quat(0.0, 90.0 - elevation, azimuth)]
+        )
+        sun.GetIntensityAttr().Set(intensity)
+
+    return terrain_path, set_sunlight
+
+
+def _sample_record(
+    index: int, count: int, azimuth: float, elevation: float, intensity: float
+) -> dict:
+    stem = "frame" if count == 1 else f"frame_{index:06d}"
+    return {
+        "image": f"{stem}.png",
+        "pose": f"{stem}.pose.json",
+        "skeleton": f"{stem}.skeleton.png",
+        "sun_azimuth_deg": azimuth,
+        "sun_elevation_deg": elevation,
+        "sun_intensity": intensity,
+    }
+
+
+def _capture_fixed_dataset(
+    env: AnyEnv,
+    sim_app: SimulationApp,
+    *,
+    output: Path,
+    calibration: SnapshotCalibration,
+    count: int,
+    warmup: int,
+    prepare_frame: Callable[[int], None],
+    samples: list[dict],
+    sequence_metadata: dict | None = None,
+) -> None:
+    from srb.cli.commands.agent_runtime import _capture_snapshot
+
+    _capture_snapshot(
+        env,
+        sim_app,
+        str(output / "frame.png"),
+        count=count,
+        calibration=calibration,
+        warmup=warmup,
+        export_pose=True,
+        export_skeleton=True,
+        prepare_fixed_view_frame=prepare_frame,
+    )
+
+    for sample in samples:
+        with (output / sample["pose"]).open(encoding="utf-8") as handle:
+            position = json.load(handle)["robots"][0]["position_world_m"]
+        sample["horizontal_distance_m"] = hypot(*position[:2])
+    viewer = env.unwrapped.cfg.viewer
+    manifest = {
+        "camera_height_above_local_ground_m": _CAMERA_HEIGHT_M,
+        "camera_eye_world_m": viewer.eye,
+        "camera_lookat_world_m": viewer.lookat,
+        "samples": samples,
+    }
+    if sequence_metadata is not None:
+        manifest["sequence"] = sequence_metadata
+    (output / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+
+
+def collect_dog_pose_dataset(
+    env: AnyEnv,
+    sim_app: SimulationApp,
+    *,
+    output: Path,
+    calibration: SnapshotCalibration,
+    distances: Sequence[float],
+    yaws: Sequence[float],
+    settle_steps: int,
+    warmup: int,
+) -> None:
+    """Capture one image, skeleton overlay and pose per placement and light."""
+    import torch
+
+    from srb.cli.commands.agent_runtime import _settle_robots
+    from srb.utils.math import rpy_to_quat
+
+    task = env.unwrapped
+    robot = task.scene["robot"]
+    terrain_path, set_sunlight = _fixed_view(env)
+
+    ground_z = {
+        distance: _terrain_height(terrain_path, 0.0, -distance)
+        for distance in distances
+    }
+    joint_position = robot.data.default_joint_pos.torch.clone()
+    joint_velocity = torch.zeros_like(joint_position)
+    root_velocity = joint_position.new_zeros((1, 6))
+    cases = list(product(distances, yaws, _SUNLIGHT))
+    samples = []
+
+    def prepare_frame(index: int) -> None:
+        distance, yaw, (azimuth, elevation, intensity) = cases[index]
+        if index % len(_SUNLIGHT) == 0:
+            root_pose = joint_position.new_tensor(
+                [[0.0, -distance, ground_z[distance] + 0.62, *rpy_to_quat(0, 0, yaw)]]
+            )
+            robot.reset()
+            robot.write_root_pose_to_sim_index(root_pose=root_pose)
+            robot.write_root_velocity_to_sim_index(root_velocity=root_velocity)
+            robot.write_joint_state_to_sim_index(
+                position=joint_position, velocity=joint_velocity
+            )
+            robot.actuators.target_command.set_position_index(value=joint_position)
+            _settle_robots(env, sim_app, steps=settle_steps)
+
+            # Align the settled pose to the requested XY while preserving height
+            # above the local terrain. Small contact drift otherwise changes range.
+            settled = robot.data.root_link_pose_w.torch.clone()
+            x, y = settled[0, :2].tolist()
+            settled[0, :2] = root_pose[0, :2]
+            settled[0, 2] += ground_z[distance] - _terrain_height(terrain_path, x, y)
+            robot.write_root_pose_to_sim_index(root_pose=settled)
+            robot.write_root_velocity_to_sim_index(root_velocity=root_velocity)
+
+        set_sunlight(azimuth, elevation, intensity)
+        sample = _sample_record(index, len(cases), azimuth, elevation, intensity)
+        sample.update(
+            target_horizontal_distance_m=distance,
+            target_yaw_deg=yaw,
+        )
+        samples.append(sample)
+
+    _capture_fixed_dataset(
+        env,
+        sim_app,
+        output=output,
+        count=len(cases),
+        calibration=calibration,
+        warmup=warmup,
+        prepare_frame=prepare_frame,
+        samples=samples,
+    )
+
+
+def collect_dog_pose_sequence(
+    env: AnyEnv,
+    sim_app: SimulationApp,
+    *,
+    output: Path,
+    calibration: SnapshotCalibration,
+    count: int,
+    fps: int,
+    seed: int,
+    warmup: int,
+) -> None:
+    """Animate the robot and sun in a calibrated camera's fixed field of view."""
+    import torch
+
+    from srb.cli.commands.agent_snapshot_gait import scripted_joint_positions
+    from srb.utils.math import rpy_to_quat
+
+    robot = env.unwrapped.scene["robot"]
+    terrain_path, set_sunlight = _fixed_view(env)
+    rest_joints = robot.data.default_joint_pos.torch
+    joint_velocity = torch.zeros_like(rest_joints)
+    root_velocity = rest_joints.new_zeros((1, 6))
+    rng = Random(seed)
+    phase, sway, light_phase = (rng.uniform(0.0, tau) for _ in range(3))
+    x_radius = rng.uniform(0.85, 1.25)
+    y_radius = rng.uniform(1.0, 1.5)
+    turn_rate = rng.choice((-1.0, 1.0)) * rng.uniform(0.36, 0.5)
+    light_azimuth = rng.uniform(0.0, 360.0)
+    samples: list[dict] = []
+
+    def ground_height(x: float, y: float) -> float:
+        return _terrain_height(terrain_path, x, y)
+
+    def prepare_frame(index: int) -> None:
+        time_s = index / fps
+        angle = phase + turn_rate * time_s
+        sway_angle = 2.0 * angle + sway
+        x = x_radius * cos(angle) + 0.12 * sin(sway_angle)
+        y = _CAMERA_LOOK_Y_M + y_radius * sin(angle) + 0.12 * cos(sway_angle)
+        vx = turn_rate * (-x_radius * sin(angle) + 0.24 * cos(sway_angle))
+        vy = turn_rate * (y_radius * cos(angle) - 0.24 * sin(sway_angle))
+        yaw = atan2(vy, vx)
+        root_z = ground_height(x, y) + 0.40
+        root_pose = rest_joints.new_tensor(
+            [[x, y, root_z, *rpy_to_quat(0.0, 0.0, yaw, deg=False)]]
+        )
+        joint_position = scripted_joint_positions(
+            robot, (x, y), root_z, yaw, hypot(vx, vy), time_s, ground_height
+        )
+        robot.write_root_pose_to_sim_index(root_pose=root_pose)
+        robot.write_root_velocity_to_sim_index(root_velocity=root_velocity)
+        robot.write_joint_state_to_sim_index(
+            position=joint_position, velocity=joint_velocity
+        )
+
+        # The sun sweeps faster than real lunar time for visual variation.
+        azimuth = (light_azimuth + 36.0 * time_s) % 360.0
+        elevation = 42.0 + 20.0 * sin(0.83 * time_s + light_phase)
+        intensity = 1080.0 + 280.0 * cos(1.1 * time_s + light_phase)
+        set_sunlight(azimuth, elevation, intensity)
+        sample = _sample_record(index, count, azimuth, elevation, intensity)
+        sample.update(
+            time_s=time_s, target_world_xy_m=[x, y], target_yaw_deg=degrees(yaw)
+        )
+        samples.append(sample)
+
+    _capture_fixed_dataset(
+        env,
+        sim_app,
+        output=output,
+        count=count,
+        calibration=calibration,
+        warmup=warmup,
+        prepare_frame=prepare_frame,
+        samples=samples,
+        sequence_metadata={"fps": fps, "seed": seed, "motion": "scripted_kinematic"},
+    )

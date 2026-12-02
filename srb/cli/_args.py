@@ -246,6 +246,34 @@ def add_interface_args(
         default=None,
     )
     snapshot_group.add_argument(
+        "--snapshot-focal-length",
+        metavar="MM",
+        help=(
+            "Focal length of the snapshot camera in millimeters (default: 35). "
+            "A shorter focal length gives a wider view. Needs --snapshot."
+        ),
+        type=_nonnegative_finite_float_arg,
+        default=None,
+    )
+    snapshot_group.add_argument(
+        "--snapshot-calibration",
+        metavar="FILE",
+        type=Path,
+        help=(
+            "Use an OpenCV JSON or Bouguet MAT file for snapshot intrinsics, "
+            "distortion and image size. Needs --snapshot and cannot be combined "
+            "with --snapshot-focal-length."
+        ),
+    )
+    snapshot_group.add_argument(
+        "--snapshot-camera",
+        metavar="NAME",
+        help=(
+            "Capture from a camera mount on the first robot, such as cam_front. "
+            "Needs --snapshot. Orbiting multiple views uses the external camera."
+        ),
+    )
+    snapshot_group.add_argument(
         "--snapshot-warmup",
         "--snapshot_warmup",
         dest="snapshot_warmup",

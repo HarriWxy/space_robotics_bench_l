@@ -15,8 +15,10 @@ if TYPE_CHECKING:
 def snapshot_camera_calibration(
     camera_params: Mapping[str, Any],
     image_shape: tuple[int, int],
+    *,
+    calibrated_intrinsics: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return the optical camera extrinsics and pinhole intrinsics."""
+    """Return the optical camera extrinsics and the render's intrinsics."""
     height, width = image_shape
     if tuple(camera_params.get("renderProductResolution", ())) != (width, height):
         raise RuntimeError("Camera parameters do not match the snapshot resolution.")
@@ -24,10 +26,13 @@ def snapshot_camera_calibration(
     # Replicator returns row-vector USD matrices. Convert to column-vector
     # matrices and flip camera Y and Z into the optical convention.
     usd_view = np.asarray(camera_params["cameraViewTransform"]).reshape(4, 4).T
-    projection = np.asarray(camera_params["cameraProjection"]).reshape(4, 4).T
     camera_from_world = np.diag([1.0, -1.0, -1.0, 1.0]) @ usd_view
+    if calibrated_intrinsics is not None:
+        # Replicator's linear projection matrix does not encode the native lens model.
+        return camera_from_world, calibrated_intrinsics
 
     # Convert the perspective projection from NDC to top-left image coordinates.
+    projection = np.asarray(camera_params["cameraProjection"]).reshape(4, 4).T
     fx = float(projection[0, 0]) * width / 2
     fy = float(projection[1, 1]) * height / 2
     cx = (1.0 - float(projection[0, 2])) * width / 2
@@ -42,6 +47,8 @@ def snapshot_pose_json(
     image_shape: tuple[int, int],
     camera_from_world: np.ndarray,
     intrinsics: np.ndarray,
+    *,
+    distortion: tuple[float, float, float, float, float] | None = None,
 ) -> str:
     """Serialize world and optical frame poses for a frozen render."""
     from srb.utils.math import matrix_from_quat
@@ -69,21 +76,19 @@ def snapshot_pose_json(
         for env_id, pose in enumerate(root_pose.tolist())
     ]
 
-    return (
-        json.dumps(
-            {
-                "image": image_name,
-                "width": width,
-                "height": height,
-                "camera_axes": "x right, y down, z forward",
-                "image_origin": "top-left corner, first pixel center at (0.5, 0.5)",
-                "translation_unit": "m",
-                "K": intrinsics.tolist(),
-                "T_camera_world": camera_from_world.tolist(),
-                "robots": robots,
-            },
-            indent=2,
-            allow_nan=False,
-        )
-        + "\n"
-    )
+    record = {
+        "image": image_name,
+        "width": width,
+        "height": height,
+        "camera_axes": "x right, y down, z forward",
+        "image_origin": "top-left corner, first pixel center at (0.5, 0.5)",
+        "translation_unit": "m",
+        "K": intrinsics.tolist(),
+        "T_camera_world": camera_from_world.tolist(),
+        "robots": robots,
+    }
+    if distortion is not None:
+        record["image_origin"] = "first pixel center at (0, 0)"
+        record["distortion_model"] = "opencv_pinhole"
+        record["distortion_coefficients"] = distortion
+    return json.dumps(record, indent=2, allow_nan=False) + "\n"

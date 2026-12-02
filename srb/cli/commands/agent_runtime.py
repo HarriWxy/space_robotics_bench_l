@@ -22,6 +22,7 @@ from srb.utils.path import DEFAULT_DATETIME_FORMAT, SRB_LOGS_DIR, new_eval_logdi
 from srb.utils.redaction import redact_secret_arguments
 
 if TYPE_CHECKING:
+    from srb.cli.commands.agent_snapshot_calibration import SnapshotCalibration
     from srb.core.env.runtime import CapabilityDecision
 
 
@@ -502,6 +503,9 @@ def _run_agent_with_env(
 
     snapshot_path = kwargs.pop("snapshot_path", None)
     snapshot_count = kwargs.pop("snapshot_count", None)
+    snapshot_focal_length = kwargs.pop("snapshot_focal_length", None)
+    calibration_path = kwargs.pop("snapshot_calibration", None)
+    snapshot_camera = kwargs.pop("snapshot_camera", None)
     snapshot_warmup = kwargs.pop("snapshot_warmup", None)
     snapshot_settle = kwargs.pop("snapshot_settle", None)
     snapshot_pose = kwargs.pop("snapshot_pose", False)
@@ -516,6 +520,35 @@ def _run_agent_with_env(
         _raise_invalid_input("--snapshot-skeleton needs --snapshot")
     if snapshot_count is not None and not snapshot_path:
         _raise_invalid_input("--snapshot-count needs --snapshot")
+    if snapshot_camera is not None:
+        if not snapshot_path:
+            _raise_invalid_input("--snapshot-camera needs --snapshot")
+        if snapshot_count is not None and snapshot_count > 1:
+            _raise_invalid_input(
+                "--snapshot-count greater than one orbits the external camera; "
+                "use one view with --snapshot-camera"
+            )
+    if snapshot_focal_length is not None:
+        if not snapshot_path:
+            _raise_invalid_input("--snapshot-focal-length needs --snapshot")
+        if snapshot_focal_length <= 0:
+            _raise_invalid_input("--snapshot-focal-length must be positive")
+    calibration = None
+    if calibration_path is not None:
+        if not snapshot_path:
+            _raise_invalid_input("--snapshot-calibration needs --snapshot")
+        if snapshot_focal_length is not None:
+            _raise_invalid_input(
+                "--snapshot-calibration cannot be combined with --snapshot-focal-length"
+            )
+        from srb.cli.commands.agent_snapshot_calibration import (
+            load_snapshot_calibration,
+        )
+
+        try:
+            calibration = load_snapshot_calibration(calibration_path.expanduser())
+        except ValueError as exc:
+            _raise_invalid_input(str(exc))
     snapshot_count = 1 if snapshot_count is None else snapshot_count
     snapshot_warmup = 16 if snapshot_warmup is None else snapshot_warmup
     snapshot_settle = 0 if snapshot_settle is None else snapshot_settle
@@ -784,6 +817,8 @@ def _run_agent_with_env(
             snapshot_path
             and snapshot_count == 1
             and not (snapshot_pose or snapshot_skeleton)
+            and calibration is None
+            and snapshot_camera is None
         ):
             env_cfg.sim.use_fabric = False
 
@@ -835,6 +870,9 @@ def _run_agent_with_env(
                     launcher.app,
                     snapshot_path,
                     count=snapshot_count,
+                    focal_length=snapshot_focal_length,
+                    calibration=calibration,
+                    camera_name=snapshot_camera,
                     warmup=snapshot_warmup,
                     export_pose=snapshot_pose,
                     export_skeleton=snapshot_skeleton,
@@ -1099,9 +1137,13 @@ def _capture_snapshot(
     out_path: str,
     *,
     count: int = 1,
+    focal_length: float | None = None,
+    calibration: SnapshotCalibration | None = None,
+    camera_name: str | None = None,
     warmup: int = 16,
     export_pose: bool = False,
     export_skeleton: bool = False,
+    prepare_fixed_view_frame: Callable[[int], None] | None = None,
 ) -> None:
     from math import cos, sin, tau
 
@@ -1121,16 +1163,46 @@ def _capture_snapshot(
     viewer = getattr(unwrapped, "cfg", None)
     viewer = getattr(viewer, "viewer", None)
     eye, lookat = viewer_pose_w(unwrapped, viewer)
-    resolution = getattr(viewer, "resolution", None) or (1280, 720)
-    width, height = int(resolution[0]), int(resolution[1])
+    prim_path = "/World/SnapshotCamera"
+    mounted_transform = None
+    if camera_name is not None:
+        from srb.cli.commands.agent_snapshot_mount import resolve_snapshot_mount
 
-    cam = UsdGeom.Camera.Define(stage, "/World/SnapshotCamera")
-    cam.CreateHorizontalApertureAttr().Set(36.0)
-    cam.CreateFocalLengthAttr().Set(35.0)
-    cam.CreateClippingRangeAttr().Set(Gf.Vec2f(0.01, 1_000_000.0))
+        prim_path, mounted_transform = resolve_snapshot_mount(
+            unwrapped, stage, camera_name
+        )
+    distortion = None
+    reprojection = None
+    if calibration is not None and prepare_fixed_view_frame is not None:
+        from srb.cli.commands.agent_snapshot_reprojection import SnapshotReprojection
+
+        reprojection = SnapshotReprojection(calibration)
+    if calibration is None:
+        resolution = getattr(viewer, "resolution", None) or (1280, 720)
+        width, height = int(resolution[0]), int(resolution[1])
+    else:
+        width, height = calibration.image_size
+        distortion = calibration.distortion_coefficients
+
+    if calibration is not None and reprojection is None:
+        cam = calibration.spawn_camera(prim_path)
+    else:
+        cam = UsdGeom.Camera.Define(stage, prim_path)
+        if reprojection is None:
+            cam.CreateHorizontalApertureAttr().Set(36.0)
+            cam.CreateFocalLengthAttr().Set(
+                35.0 if focal_length is None else focal_length
+            )
+        else:
+            cam.CreateFocalLengthAttr().Set(reprojection.focal_length)
+            cam.CreateHorizontalApertureAttr().Set(reprojection.horizontal_aperture)
+            cam.CreateVerticalApertureAttr().Set(reprojection.vertical_aperture)
+        cam.CreateClippingRangeAttr().Set(Gf.Vec2f(0.01, 1_000_000.0))
     xformable = UsdGeom.Xformable(cam.GetPrim())
     xformable.ClearXformOpOrder()
     xf_op = xformable.AddTransformOp()
+    if mounted_transform is not None:
+        xf_op.Set(mounted_transform)
 
     from srb.utils.spatial import pick_camera_up
 
@@ -1142,25 +1214,29 @@ def _capture_snapshot(
     rgb_annot = rep.AnnotatorRegistry.get_annotator("rgb")
     rgb_annot.attach([rp])
     camera_annot = None
-    if export_pose or export_skeleton:
+    if export_pose or export_skeleton or reprojection is not None:
         camera_annot = rep.AnnotatorRegistry.get_annotator("camera_params")
         camera_annot.attach([rp])
 
     try:
         # Publish the final PhysX link transforms after no-render settling,
         # before freezing physics and letting the camera accumulate samples.
-        unwrapped.sim.forward()
         for index in range(count):
-            angle = tau * index / count
-            view_eye = (
-                lookat[0] + dx * cos(angle) - dy * sin(angle),
-                lookat[1] + dx * sin(angle) + dy * cos(angle),
-                eye[2],
-            )
-            up = pick_camera_up(view_eye, lookat, preferred_up=(0.0, 0.0, 1.0))
-            view = Gf.Matrix4d()
-            view.SetLookAt(Gf.Vec3d(*view_eye), target, Gf.Vec3d(*up))
-            xf_op.Set(view.GetInverse())
+            if prepare_fixed_view_frame is not None:
+                prepare_fixed_view_frame(index)
+            if index == 0 or prepare_fixed_view_frame is not None:
+                unwrapped.sim.forward()
+            if mounted_transform is None:
+                angle = tau * index / count if prepare_fixed_view_frame is None else 0.0
+                view_eye = (
+                    lookat[0] + dx * cos(angle) - dy * sin(angle),
+                    lookat[1] + dx * sin(angle) + dy * cos(angle),
+                    eye[2],
+                )
+                up = pick_camera_up(view_eye, lookat, preferred_up=(0.0, 0.0, 1.0))
+                view = Gf.Matrix4d()
+                view.SetLookAt(Gf.Vec3d(*view_eye), target, Gf.Vec3d(*up))
+                xf_op.Set(view.GetInverse())
             update_app_without_physics(sim_app, max(int(warmup), 1))
             frame = rgb_annot.get_data()
             if frame is None or getattr(frame, "size", 0) == 0:
@@ -1172,7 +1248,6 @@ def _capture_snapshot(
             if arr.ndim == 3 and arr.shape[-1] >= 3:
                 arr = arr[..., :3]
 
-            image = Image.fromarray(arr.astype("uint8"))
             out = output
             if count > 1:
                 out = output.with_name(f"{output.stem}_{index:06d}{output.suffix}")
@@ -1185,8 +1260,18 @@ def _capture_snapshot(
                 )
 
                 camera_from_world, intrinsics = snapshot_camera_calibration(
-                    camera_annot.get_data(), arr.shape[:2]
+                    camera_annot.get_data(),
+                    arr.shape[:2],
+                    calibrated_intrinsics=(
+                        calibration.intrinsics
+                        if calibration is not None and reprojection is None
+                        else None
+                    ),
                 )
+                if reprojection is not None and calibration is not None:
+                    arr = reprojection.remap(arr, intrinsics)
+                    intrinsics = calibration.intrinsics
+                image = Image.fromarray(arr.astype("uint8"))
                 if export_pose:
                     pose_json = snapshot_pose_json(
                         unwrapped.scene,
@@ -1194,6 +1279,7 @@ def _capture_snapshot(
                         arr.shape[:2],
                         camera_from_world,
                         intrinsics,
+                        distortion=distortion,
                     )
                 if export_skeleton:
                     from srb.cli.commands.agent_snapshot_skeleton import (
@@ -1201,8 +1287,14 @@ def _capture_snapshot(
                     )
 
                     skeleton_image = draw_shousuo_skeleton(
-                        image, unwrapped.scene, camera_from_world, intrinsics
+                        image,
+                        unwrapped.scene,
+                        camera_from_world,
+                        intrinsics,
+                        distortion=distortion,
                     )
+            else:
+                image = Image.fromarray(arr.astype("uint8"))
             out.parent.mkdir(parents=True, exist_ok=True)
             image.save(out)
             logging.info(f"Saved snapshot ({width}x{height}) to {out}")
