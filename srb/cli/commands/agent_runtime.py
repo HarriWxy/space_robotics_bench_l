@@ -1211,14 +1211,16 @@ def _capture_snapshot(
     dx, dy = eye[0] - lookat[0], eye[1] - lookat[1]
 
     rp = rep.create.render_product(cam.GetPath().pathString, (width, height))
-    rgb_annot = rep.AnnotatorRegistry.get_annotator("rgb")
-    rgb_annot.attach([rp])
+    rgb_annot = None
     camera_annot = None
-    if export_pose or export_skeleton or reprojection is not None:
-        camera_annot = rep.AnnotatorRegistry.get_annotator("camera_params")
-        camera_annot.attach([rp])
 
     try:
+        rgb_annot = rep.AnnotatorRegistry.get_annotator("rgb")
+        rgb_annot.attach([rp])
+        if export_pose or export_skeleton or reprojection is not None:
+            camera_annot = rep.AnnotatorRegistry.get_annotator("camera_params")
+            camera_annot.attach([rp])
+
         # Publish the final PhysX link transforms after no-render settling,
         # before freezing physics and letting the camera accumulate samples.
         for index in range(count):
@@ -1313,6 +1315,10 @@ def _capture_snapshot(
                     annotator.detach([rp])
                 except Exception as exc:  # noqa: BLE001
                     logging.debug("Snapshot annotator detach cleanup failed: %s", exc)
+        try:
+            rp.destroy()
+        except Exception as exc:  # noqa: BLE001
+            logging.debug("Snapshot render product cleanup failed: %s", exc)
 
 
 _dispatch_agent_workflow = _dispatch_cli.dispatch_agent_workflow

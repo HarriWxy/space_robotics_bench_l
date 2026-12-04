@@ -79,17 +79,25 @@ def _fixed_view(env: AnyEnv) -> tuple[str, Callable[[float, float, float], None]
 
 
 def _sample_record(
-    index: int, count: int, azimuth: float, elevation: float, intensity: float
+    index: int,
+    count: int,
+    azimuth: float,
+    elevation: float,
+    intensity: float,
+    *,
+    export_skeleton: bool,
 ) -> dict:
     stem = "frame" if count == 1 else f"frame_{index:06d}"
-    return {
+    sample = {
         "image": f"{stem}.png",
         "pose": f"{stem}.pose.json",
-        "skeleton": f"{stem}.skeleton.png",
         "sun_azimuth_deg": azimuth,
         "sun_elevation_deg": elevation,
         "sun_intensity": intensity,
     }
+    if export_skeleton:
+        sample["skeleton"] = f"{stem}.skeleton.png"
+    return sample
 
 
 def _capture_fixed_dataset(
@@ -102,6 +110,7 @@ def _capture_fixed_dataset(
     warmup: int,
     prepare_frame: Callable[[int], None],
     samples: list[dict],
+    export_skeleton: bool,
     sequence_metadata: dict | None = None,
 ) -> None:
     from srb.cli.commands.agent_runtime import _capture_snapshot
@@ -114,7 +123,7 @@ def _capture_fixed_dataset(
         calibration=calibration,
         warmup=warmup,
         export_pose=True,
-        export_skeleton=True,
+        export_skeleton=export_skeleton,
         prepare_fixed_view_frame=prepare_frame,
     )
 
@@ -146,8 +155,9 @@ def collect_dog_pose_dataset(
     yaws: Sequence[float],
     settle_steps: int,
     warmup: int,
+    export_skeleton: bool = True,
 ) -> None:
-    """Capture one image, skeleton overlay and pose per placement and light."""
+    """Capture an image and pose with an optional skeleton per placement and light."""
     import torch
 
     from srb.cli.commands.agent_runtime import _settle_robots
@@ -192,7 +202,14 @@ def collect_dog_pose_dataset(
             robot.write_root_velocity_to_sim_index(root_velocity=root_velocity)
 
         set_sunlight(azimuth, elevation, intensity)
-        sample = _sample_record(index, len(cases), azimuth, elevation, intensity)
+        sample = _sample_record(
+            index,
+            len(cases),
+            azimuth,
+            elevation,
+            intensity,
+            export_skeleton=export_skeleton,
+        )
         sample.update(
             target_horizontal_distance_m=distance,
             target_yaw_deg=yaw,
@@ -208,6 +225,7 @@ def collect_dog_pose_dataset(
         warmup=warmup,
         prepare_frame=prepare_frame,
         samples=samples,
+        export_skeleton=export_skeleton,
     )
 
 
@@ -221,6 +239,8 @@ def collect_dog_pose_sequence(
     fps: int,
     seed: int,
     warmup: int,
+    start_xy: tuple[float, float] | None = None,
+    export_skeleton: bool = True,
 ) -> None:
     """Animate the robot and sun in a calibrated camera's fixed field of view."""
     import torch
@@ -241,6 +261,14 @@ def collect_dog_pose_sequence(
     light_azimuth = rng.uniform(0.0, 360.0)
     samples: list[dict] = []
 
+    initial_sway = 2.0 * phase + sway
+    initial_x = x_radius * cos(phase) + 0.12 * sin(initial_sway)
+    initial_y = _CAMERA_LOOK_Y_M + y_radius * sin(phase) + 0.12 * cos(initial_sway)
+    offset_x, offset_y = (0.0, 0.0)
+    if start_xy is not None:
+        offset_x = start_xy[0] - initial_x
+        offset_y = start_xy[1] - initial_y
+
     def ground_height(x: float, y: float) -> float:
         return _terrain_height(terrain_path, x, y)
 
@@ -248,8 +276,8 @@ def collect_dog_pose_sequence(
         time_s = index / fps
         angle = phase + turn_rate * time_s
         sway_angle = 2.0 * angle + sway
-        x = x_radius * cos(angle) + 0.12 * sin(sway_angle)
-        y = _CAMERA_LOOK_Y_M + y_radius * sin(angle) + 0.12 * cos(sway_angle)
+        x = x_radius * cos(angle) + 0.12 * sin(sway_angle) + offset_x
+        y = _CAMERA_LOOK_Y_M + y_radius * sin(angle) + 0.12 * cos(sway_angle) + offset_y
         vx = turn_rate * (-x_radius * sin(angle) + 0.24 * cos(sway_angle))
         vy = turn_rate * (y_radius * cos(angle) - 0.24 * sin(sway_angle))
         yaw = atan2(vy, vx)
@@ -271,7 +299,9 @@ def collect_dog_pose_sequence(
         elevation = 42.0 + 20.0 * sin(0.83 * time_s + light_phase)
         intensity = 1080.0 + 280.0 * cos(1.1 * time_s + light_phase)
         set_sunlight(azimuth, elevation, intensity)
-        sample = _sample_record(index, count, azimuth, elevation, intensity)
+        sample = _sample_record(
+            index, count, azimuth, elevation, intensity, export_skeleton=export_skeleton
+        )
         sample.update(
             time_s=time_s, target_world_xy_m=[x, y], target_yaw_deg=degrees(yaw)
         )
@@ -286,5 +316,13 @@ def collect_dog_pose_sequence(
         warmup=warmup,
         prepare_frame=prepare_frame,
         samples=samples,
-        sequence_metadata={"fps": fps, "seed": seed, "motion": "scripted_kinematic"},
+        export_skeleton=export_skeleton,
+        sequence_metadata={
+            "fps": fps,
+            "seed": seed,
+            "motion": "scripted_kinematic",
+            "start_xy_world_m": start_xy
+            if start_xy is not None
+            else (initial_x, initial_y),
+        },
     )

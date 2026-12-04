@@ -61,7 +61,26 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dynamic-frames",
         type=_positive_int_arg,
-        help="Capture this many frames of scripted motion and changing sunlight.",
+        help="Capture this many dynamic frames per group.",
+    )
+    parser.add_argument(
+        "--groups",
+        type=_positive_int_arg,
+        default=1,
+        help="Number of dynamic groups. Multiple groups use numbered subdirectories.",
+    )
+    parser.add_argument(
+        "--start-xy",
+        nargs=2,
+        type=_finite_float_arg,
+        metavar=("X", "Y"),
+        help="World XY of the robot base in the first frame of each group, in meters.",
+    )
+    parser.add_argument(
+        "--no-skeleton",
+        dest="export_skeleton",
+        action="store_false",
+        help="Save only the RGB images and pose labels.",
     )
     parser.add_argument(
         "--fps", type=_positive_int_arg, default=12, help="Dynamic sequence frame rate."
@@ -70,7 +89,7 @@ def _parse_args() -> argparse.Namespace:
         "--seed",
         type=_nonnegative_int_arg,
         default=0,
-        help="Seed for the dynamic route and light schedule.",
+        help="Seed for the first dynamic group. Each following group adds one.",
     )
     args = parser.parse_args()
 
@@ -81,6 +100,8 @@ def _parse_args() -> argparse.Namespace:
         parser.error("--output must point to a new or empty directory")
     if any(not 1.0 <= distance <= 10.0 for distance in args.distances):
         parser.error("--distances must be between 1 and 10 meters")
+    if args.dynamic_frames is None and (args.groups != 1 or args.start_xy is not None):
+        parser.error("--groups and --start-xy require --dynamic-frames")
     try:
         args.calibration = load_snapshot_calibration(args.calibration.expanduser())
     except ValueError as exc:
@@ -120,18 +141,29 @@ def _run_collection(args: argparse.Namespace, config_path: Path, app) -> None:
                     yaws=args.yaws,
                     settle_steps=args.settle,
                     warmup=args.warmup,
+                    export_skeleton=args.export_skeleton,
                 )
             else:
-                collect_dog_pose_sequence(
-                    env,
-                    app,
-                    output=args.output,
-                    calibration=args.calibration,
-                    count=args.dynamic_frames,
-                    fps=args.fps,
-                    seed=args.seed,
-                    warmup=args.warmup,
-                )
+                for group_index in range(args.groups):
+                    output = (
+                        args.output
+                        if args.groups == 1
+                        else args.output / f"group_{group_index:03d}"
+                    )
+                    collect_dog_pose_sequence(
+                        env,
+                        app,
+                        output=output,
+                        calibration=args.calibration,
+                        count=args.dynamic_frames,
+                        fps=args.fps,
+                        seed=args.seed + group_index,
+                        warmup=args.warmup,
+                        start_xy=tuple(args.start_xy)
+                        if args.start_xy is not None
+                        else None,
+                        export_skeleton=args.export_skeleton,
+                    )
         finally:
             env.close()
 
