@@ -5,10 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
 
 _TASK = "srb/locomotion_velocity_tracking"
+_CAPTURE_FILE = re.compile(
+    r"(?:frame(?:_[0-9]{6,})?|overview)\.(?:png|pose\.json|skeleton\.png)|manifest\.json"
+)
+_GROUP_DIR = re.compile(r"group_[0-9]{3,}")
 
 
 def _parse_args() -> argparse.Namespace:
@@ -21,7 +28,12 @@ def _parse_args() -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--output", required=True, type=Path, help="New or empty dataset directory."
+        "--output", required=True, type=Path, help="Dataset output directory."
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace previous captures in --output after a successful collection.",
     )
     camera = parser.add_mutually_exclusive_group(required=True)
     camera.add_argument(
@@ -79,6 +91,12 @@ def _parse_args() -> argparse.Namespace:
         help="Render gray lunar soil, shallow craters, and scattered Apollo rock samples (overview default).",
     )
     parser.add_argument(
+        "--measured-ground-patch",
+        type=Path,
+        metavar="PATCH.npz",
+        help="Blend a single metric soil sample into the calibrated --reference-surface material.",
+    )
+    parser.add_argument(
         "--device", default="cuda:0", help="Isaac Lab simulation device."
     )
     parser.add_argument(
@@ -117,25 +135,155 @@ def _parse_args() -> argparse.Namespace:
     args = parser.parse_args()
 
     args.output = args.output.expanduser().resolve()
-    if args.output.exists() and (
-        not args.output.is_dir() or any(args.output.iterdir())
-    ):
-        parser.error("--output must point to a new or empty directory")
+    if args.output.exists() and not args.output.is_dir():
+        parser.error("--output must point to a directory")
+    if args.output.is_dir() and not args.overwrite and any(args.output.iterdir()):
+        parser.error("--output must be new or empty unless --overwrite is set")
     if any(not 1.0 <= distance <= 10.0 for distance in args.distances):
         parser.error("--distances must be between 1 and 10 meters")
     if args.lunar_overview and args.dynamic_frames is not None:
         parser.error("--lunar-overview captures a single scene")
     if args.dynamic_frames is None and (args.groups != 1 or args.start_xy is not None):
         parser.error("--groups and --start-xy require --dynamic-frames")
-    if args.calibration is not None:
+    args.calibration_path = None
+    if args.measured_ground_patch is not None:
+        if not args.reference_surface or args.calibration is None:
+            parser.error(
+                "--measured-ground-patch requires --reference-surface and --calibration"
+            )
+        from srb.cli.commands.agent_snapshot_measured import MeasuredGroundPatch
+
         try:
-            args.calibration = load_snapshot_calibration(args.calibration.expanduser())
+            args.measured_ground_patch = MeasuredGroundPatch.load(
+                args.measured_ground_patch.expanduser()
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    if args.calibration is not None:
+        args.calibration_path = args.calibration.expanduser().absolute()
+        try:
+            args.calibration = load_snapshot_calibration(args.calibration_path)
         except ValueError as exc:
             parser.error(str(exc))
     return args
 
 
-def _run_collection(args: argparse.Namespace, config_path: Path, app) -> None:
+def _previous_capture_files(output: Path) -> set[Path]:
+    groups = [
+        path
+        for path in output.iterdir()
+        if _GROUP_DIR.fullmatch(path.name) and not path.is_symlink() and path.is_dir()
+    ]
+    files = {
+        path.relative_to(output)
+        for folder in [output, *groups]
+        for path in folder.iterdir()
+        if _CAPTURE_FILE.fullmatch(path.name) and (path.is_symlink() or path.is_file())
+    }
+    surface = output / "surface_detail"
+    if surface.is_dir() and not surface.is_symlink():
+        for name in (
+            "albedo.png",
+            "normal.png",
+            "roughness.png",
+            "detail_normal.png",
+            "mdl_ao.png",
+            "mdl_roughness.png",
+        ):
+            path = surface / name
+            if path.is_symlink() or path.is_file():
+                files.add(path.relative_to(output))
+    return files
+
+
+def _replace_capture(
+    staging: Path, output: Path, calibration_path: Path | None
+) -> None:
+    """Install the new captures, restoring previous files if a move fails."""
+    previous = _previous_capture_files(output)
+    rendered = {
+        path.relative_to(staging) for path in staging.rglob("*") if path.is_file()
+    }
+    if not rendered:
+        raise RuntimeError("No capture files were produced.")
+    for folder in {output / parent for path in rendered for parent in path.parents}:
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise ValueError(f"Capture output requires a directory: {folder}")
+    for path in rendered:
+        target = output / path
+        if not target.is_symlink() and target.is_dir():
+            raise ValueError(
+                f"Cannot overwrite a directory with a capture file: {target}"
+            )
+    if calibration_path is not None:
+        targets = {output / path for path in previous | rendered}
+        if calibration_path in targets or calibration_path.resolve() in targets:
+            raise ValueError(
+                "Move the calibration input outside the capture files before overwriting."
+            )
+
+    backup = Path(mkdtemp(dir=output, prefix=".capture-backup-"))
+    moved = []
+    published = []
+    try:
+        for path in sorted(previous | rendered):
+            target = output / path
+            if target.exists() or target.is_symlink():
+                saved = backup / path
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                target.replace(saved)
+                moved.append(path)
+        for path in sorted(rendered):
+            target = output / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            (staging / path).replace(target)
+            published.append(path)
+    except BaseException:
+        try:
+            for path in reversed(published):
+                (output / path).unlink()
+            for path in reversed(moved):
+                (backup / path).replace(output / path)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Capture rollback failed. Previous files are in {backup}."
+            ) from exc
+        shutil.rmtree(backup)
+        raise
+    shutil.rmtree(backup)
+
+    for folder in {
+        output / path.parent for path in previous if path.parent != Path(".")
+    }:
+        if not any(folder.iterdir()):
+            folder.rmdir()
+
+
+def _collect(args: argparse.Namespace, config_path: Path, app) -> None:
+    from filelock import FileLock
+
+    output = args.output
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(output.with_name(f".{output.name}.capture.lock"), timeout=0):
+        if not args.overwrite:
+            if output.is_dir() and any(output.iterdir()):
+                raise ValueError(
+                    "--output must be new or empty unless --overwrite is set"
+                )
+            _run_collection(args, config_path, app, output=output)
+            return
+
+        output.mkdir(exist_ok=True)
+        with TemporaryDirectory(dir=output, prefix=".capture-") as directory:
+            staging = Path(directory) / "rendered"
+            staging.mkdir()
+            _run_collection(args, config_path, app, output=staging)
+            _replace_capture(staging, output, args.calibration_path)
+
+
+def _run_collection(
+    args: argparse.Namespace, config_path: Path, app, *, output: Path
+) -> None:
     import gymnasium
     from omni.physx import get_physx_interface
 
@@ -171,9 +319,10 @@ def _run_collection(args: argparse.Namespace, config_path: Path, app) -> None:
 
                 surface_detail = apply_lunar_surface_detail(
                     env,
-                    args.output,
+                    output,
                     reference_style=args.reference_surface or args.lunar_overview,
                     calibration=args.calibration,
+                    measured_patch=args.measured_ground_patch,
                 )
             if args.lunar_overview:
                 from srb.cli.commands.agent_snapshot_overview import (
@@ -183,7 +332,7 @@ def _run_collection(args: argparse.Namespace, config_path: Path, app) -> None:
                 capture_lunar_overview(
                     env,
                     app,
-                    output=args.output,
+                    output=output,
                     settle_steps=args.settle,
                     warmup=args.warmup,
                     export_skeleton=args.export_skeleton,
@@ -193,7 +342,7 @@ def _run_collection(args: argparse.Namespace, config_path: Path, app) -> None:
                 collect_dog_pose_dataset(
                     env,
                     app,
-                    output=args.output,
+                    output=output,
                     calibration=args.calibration,
                     distances=args.distances,
                     yaws=args.yaws,
@@ -208,19 +357,22 @@ def _run_collection(args: argparse.Namespace, config_path: Path, app) -> None:
                     # Groups share the textures in the parent dataset directory.
                     surface_detail = {
                         **surface_detail,
-                        "albedo": f"../{surface_detail['albedo']}",
-                        "normal": f"../{surface_detail['normal']}",
+                        **{
+                            key: f"../{surface_detail[key]}"
+                            for key in ("albedo", "normal", "roughness")
+                            if key in surface_detail
+                        },
                     }
                 for group_index in range(args.groups):
-                    output = (
-                        args.output
+                    group_output = (
+                        output
                         if args.groups == 1
-                        else args.output / f"group_{group_index:03d}"
+                        else output / f"group_{group_index:03d}"
                     )
                     collect_dog_pose_sequence(
                         env,
                         app,
-                        output=output,
+                        output=group_output,
                         calibration=args.calibration,
                         count=args.dynamic_frames,
                         fps=args.fps,
@@ -271,7 +423,7 @@ def main() -> int:
         sys.argv = [sys.argv[0], *overrides]
         launcher = AppLauncher(headless=True, **plan.kwargs)
         failed = invoke_hydra_entrypoint(
-            lambda: _run_collection(args, config_path, launcher.app),
+            lambda: _collect(args, config_path, launcher.app),
             label="[ShousuoDog pose dataset]",
         )
         status = int(failed)

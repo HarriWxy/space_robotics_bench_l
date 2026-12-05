@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from math import hypot
 from random import Random
@@ -10,6 +10,71 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pxr import Usd, UsdGeom
+
+
+_BAND_ROCK_COUNT = 140
+_PLAIN_ROCK_COUNT = 35
+_FRAGMENT_WIDTH_M = (0.03, 0.21)
+_SLAB_WIDTH_M = (0.26, 0.48)
+
+
+def _dataset_rock_sites(seed: int) -> tuple[list[tuple[float, float]], list[float]]:
+    """Sample rock centres and widths against the same world-space mask as the soil."""
+    import numpy as np
+
+    from srb.cli.commands.agent_snapshot_gravel import gravel_band_weight
+
+    rng = np.random.default_rng(seed)
+    positions: list[tuple[float, float]] = []
+    widths: list[float] = []
+    # Place the largest exposures first. Their neighbourhoods retain more
+    # broken fragments than the gaps between them.
+    slab_count = (_BAND_ROCK_COUNT + 12) // 25
+    slabs: list[tuple[float, float, float]] = []
+    for region, count in (
+        ("slab", slab_count),
+        ("debris", _BAND_ROCK_COUNT - slab_count),
+        ("plain", _PLAIN_ROCK_COUNT),
+    ):
+        if count == 0:
+            continue
+        # Draw a pool of candidates so the texture mask is evaluated in one pass.
+        # The finite pool also bounds work if the band is moved outside the window.
+        candidates = rng.uniform((-6.0, -12.0), (6.0, 0.2), size=(count * 128, 2))
+        exposure = gravel_band_weight(candidates[:, 0], candidates[:, 1])
+        if region == "slab":
+            weights = exposure**2
+        elif region == "debris":
+            nearby = np.zeros_like(exposure)
+            for cx, cy, width in slabs:
+                dx, dy = (candidates - (cx, cy)).T
+                nearby = np.maximum(
+                    nearby, np.exp(-(dx * dx + dy * dy) / (2 * width) ** 2)
+                )
+            weights = exposure * (0.36 + 0.64 * nearby)
+        else:
+            weights = (1.0 - exposure) ** 2
+        target = len(positions) + count
+        for x, y in candidates[rng.random(len(candidates)) < weights]:
+            width = (
+                rng.uniform(*_SLAB_WIDTH_M)
+                if region == "slab"
+                else _FRAGMENT_WIDTH_M[0]
+                + (_FRAGMENT_WIDTH_M[1] - _FRAGMENT_WIDTH_M[0]) * rng.random() ** 3
+            )
+            # Allow for rotation of the mesh's horizontal bounding box.
+            if any(
+                hypot(x - cx, y - cy) < 0.71 * (width + w)
+                for (cx, cy), w in zip(positions, widths, strict=True)
+            ):
+                continue
+            positions.append((float(x), float(y)))
+            widths.append(width)
+            if region == "slab":
+                slabs.append((x, y, width))
+            if len(positions) == target:
+                break
+    return positions, widths
 
 
 def scatter_overview_rocks(
@@ -41,7 +106,7 @@ def dataset_rocks(
     terrain_path: str,
     surface_detail: dict | None,
     clearings: Sequence[tuple[float, float, float]],
-) -> Iterator[dict | None]:
+) -> Generator[dict | None]:
     """Keep a fixed scatter visible for a complete reference-style capture."""
     if surface_detail is None or surface_detail.get("style") != "reference":
         yield surface_detail
@@ -54,27 +119,17 @@ def dataset_rocks(
     with Usd.EditContext(stage, stage.GetSessionLayer()):
         group = UsdGeom.Xform.Get(stage, "/World/DatasetRocks")
         if not group:
-            # Gravel patches at several distances, separated by dusty flats.
             rng = Random(17)
-            clusters = (
-                (-3.0, -3.2, 19),
-                (3.3, -5.0, 32),
-                (-4.5, -8.8, 25),
-                (1.6, -9.5, 12),
-                (-2.9, -1.15, 27),
-                (2.6, -1.95, 18),
-            )
-            positions = [
-                (rng.gauss(x, 0.72), rng.gauss(y, 0.41))
-                for x, y, count in clusters
-                for _ in range(count)
-            ]
-            positions.extend(
-                (rng.uniform(-6.0, 6.0), rng.uniform(-12.0, 0.2)) for _ in range(42)
-            )
+            positions, widths = _dataset_rock_sites(17)
             try:
                 group = _author_rocks(
-                    stage, terrain_path, "DatasetRocks", positions, rng, (0.03, 0.24)
+                    stage,
+                    terrain_path,
+                    "DatasetRocks",
+                    positions,
+                    rng,
+                    (_FRAGMENT_WIDTH_M[0], _SLAB_WIDTH_M[1]),
+                    widths=widths,
                 )
             except Exception:
                 stage.RemovePrim("/World/DatasetRocks")
@@ -95,7 +150,11 @@ def dataset_rocks(
             "rock_scatter": {
                 "source": "apollo_sample",
                 "seed": 17,
-                "width_range_m": [0.03, 0.24],
+                "width_range_m": [_FRAGMENT_WIDTH_M[0], _SLAB_WIDTH_M[1]],
+                "slab_width_range_m": list(_SLAB_WIDTH_M),
+                "placement": "gravel_band",
+                "requested_band_instances": _BAND_ROCK_COUNT,
+                "requested_plain_instances": _PLAIN_ROCK_COUNT,
                 "visible_instances": visible,
                 "collision": False,
             },
@@ -113,6 +172,8 @@ def _author_rocks(
     rng: Random,
     width_range: tuple[float, float],
     clearings: Sequence[tuple[float, float, float]] = (),
+    *,
+    widths: Sequence[float] | None = None,
 ) -> UsdGeom.Xform:
     """Instance the scanned meshes at raycast heights with partial burial."""
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade
@@ -123,7 +184,8 @@ def _author_rocks(
     bounds_cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
     library = stage.CreateClassPrim(f"/{group_name.removesuffix('s')}Variants")
     variants = []
-    for index in (1, 3, 5, 9, 18):
+    sample_ids = (1, 3, 5, 9, 18) if widths is None else (1, 2, 3, 5, 7, 9, 14, 18, 21)
+    for index in sample_ids:
         asset = SRB_ASSETS_DIR_SRB_OBJECT / "rock" / f"apollo_sample{index}.usdz"
         rock_stage = Usd.Stage.Open(str(asset))
         rock_bounds = bounds_cache.ComputeWorldBound(rock_stage.GetDefaultPrim())
@@ -154,16 +216,40 @@ def _author_rocks(
             continue
         variant_path, bounds = rng.choice(variants)
         size = bounds.GetSize()
-        width_m = width_range[0] + (width_range[1] - width_range[0]) * rng.random() ** 3
-        scale = width_m / max(size[0], size[1])
-        z_scale = scale * rng.uniform(0.48, 0.78)
-        burial = bounds.GetMin()[2] + size[2] * rng.uniform(0.42, 0.64)
-        z = _terrain_height(terrain_path, x, y) - burial * z_scale
+        if widths is None:
+            width_m = (
+                width_range[0] + (width_range[1] - width_range[0]) * rng.random() ** 3
+            )
+            scale = width_m / max(size[0], size[1])
+            z_scale = scale * rng.uniform(0.48, 0.78)
+            burial = bounds.GetMin()[2] + size[2] * rng.uniform(0.42, 0.64)
+            z = _terrain_height(terrain_path, x, y) - burial * z_scale
+        else:
+            width_m = widths[index]
+            # Turn scans over or onto one side to expose different faces. The
+            # lowest slivers and the larger slabs emerge little above the fines.
+            turn = rng.randrange(4)
+            vertical, horizontal = (
+                (size[1], size[2]) if turn % 2 else (size[2], size[1])
+            )
+            scale = width_m / max(size[0], horizontal)
+            z_scale = scale * rng.uniform(0.48, 0.85)
+            burial = rng.uniform(0.40, 0.74)
+            if width_m >= _SLAB_WIDTH_M[0]:
+                burial = rng.uniform(0.57, 0.75)
+                z_scale *= 0.72
+            z = (
+                _terrain_height(terrain_path, x, y)
+                + (0.5 - burial) * vertical * z_scale
+            )
 
         rock = UsdGeom.Xform.Define(stage, group.GetPath().AppendChild(f"rock_{index}"))
         rock.AddTranslateOp().Set(Gf.Vec3d(x, y, z))
         rock.AddRotateZOp().Set(rng.uniform(0.0, 360.0))
         rock.AddScaleOp().Set(Gf.Vec3f(scale, scale, z_scale))
+        if widths is not None:
+            rock.AddRotateXOp().Set(float(turn * 90))
+            rock.AddTranslateOp(opSuffix="scanCenter").Set(-bounds.GetMidpoint())
         prim = rock.GetPrim()
         # The packaged meshes carry the visual material. Physics is added only
         # by the normal object spawner, which these references bypass.
