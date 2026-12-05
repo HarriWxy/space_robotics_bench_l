@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Sequence
 from itertools import product
-from math import atan2, cos, degrees, hypot, sin, tau
+from math import atan2, ceil, copysign, cos, degrees, hypot, sin, tau
 from random import Random
 from typing import TYPE_CHECKING
 
@@ -50,8 +50,18 @@ def _terrain_height(terrain_path: str, x: float, y: float) -> float:
     return max(heights)
 
 
-def _fixed_view(env: AnyEnv) -> tuple[str, Callable[[float, float, float], None]]:
-    """Configure the dataset camera and return a setter for the existing sun."""
+def _configure_fixed_camera(env: AnyEnv) -> str:
+    """Place the calibrated camera and return the path of its terrain."""
+    task = env.unwrapped
+    terrain_path = task.cfg.scene.scenery.prim_path
+    camera_ground_z = _terrain_height(terrain_path, 0.0, 0.0)
+    task.cfg.viewer.origin_type = "world"
+    task.cfg.viewer.eye = (0.0, 0.0, camera_ground_z + _CAMERA_HEIGHT_M)
+    task.cfg.viewer.lookat = (0.0, _CAMERA_LOOK_Y_M, camera_ground_z)
+    return terrain_path
+
+
+def _sunlight_setter(env: AnyEnv) -> Callable[[float, float, float], None]:
     import omni.usd
     from pxr import UsdLux
 
@@ -59,12 +69,6 @@ def _fixed_view(env: AnyEnv) -> tuple[str, Callable[[float, float, float], None]
     from srb.utils.math import rpy_to_quat
 
     task = env.unwrapped
-    terrain_path = task.cfg.scene.scenery.prim_path
-    camera_ground_z = _terrain_height(terrain_path, 0.0, 0.0)
-    task.cfg.viewer.origin_type = "world"
-    task.cfg.viewer.eye = (0.0, 0.0, camera_ground_z + _CAMERA_HEIGHT_M)
-    task.cfg.viewer.lookat = (0.0, _CAMERA_LOOK_Y_M, camera_ground_z)
-
     stage = omni.usd.get_context().get_stage()
     sun = UsdLux.DistantLight(stage.GetPrimAtPath(task.cfg.scene.sunlight.prim_path))
     sun_view = get_scene_entity(task.scene, "sunlight")
@@ -75,7 +79,7 @@ def _fixed_view(env: AnyEnv) -> tuple[str, Callable[[float, float, float], None]
         )
         sun.GetIntensityAttr().Set(intensity)
 
-    return terrain_path, set_sunlight
+    return set_sunlight
 
 
 def _sample_record(
@@ -111,21 +115,29 @@ def _capture_fixed_dataset(
     prepare_frame: Callable[[int], None],
     samples: list[dict],
     export_skeleton: bool,
+    render_scale: int,
+    surface_detail: dict | None,
+    rock_clearings: Sequence[tuple[float, float, float]],
     sequence_metadata: dict | None = None,
 ) -> None:
     from srb.cli.commands.agent_runtime import _capture_snapshot
+    from srb.cli.commands.agent_snapshot_rocks import dataset_rocks
 
-    _capture_snapshot(
-        env,
-        sim_app,
-        str(output / "frame.png"),
-        count=count,
-        calibration=calibration,
-        warmup=warmup,
-        export_pose=True,
-        export_skeleton=export_skeleton,
-        prepare_fixed_view_frame=prepare_frame,
-    )
+    with dataset_rocks(
+        env.unwrapped.cfg.scene.scenery.prim_path, surface_detail, rock_clearings
+    ) as capture_surface:
+        _capture_snapshot(
+            env,
+            sim_app,
+            str(output / "frame.png"),
+            count=count,
+            calibration=calibration,
+            warmup=warmup,
+            export_pose=True,
+            export_skeleton=export_skeleton,
+            prepare_fixed_view_frame=prepare_frame,
+            render_scale=render_scale,
+        )
 
     for sample in samples:
         with (output / sample["pose"]).open(encoding="utf-8") as handle:
@@ -136,6 +148,8 @@ def _capture_fixed_dataset(
         "camera_height_above_local_ground_m": _CAMERA_HEIGHT_M,
         "camera_eye_world_m": viewer.eye,
         "camera_lookat_world_m": viewer.lookat,
+        "render_scale": render_scale,
+        "lunar_surface_detail": capture_surface,
         "samples": samples,
     }
     if sequence_metadata is not None:
@@ -156,6 +170,8 @@ def collect_dog_pose_dataset(
     settle_steps: int,
     warmup: int,
     export_skeleton: bool = True,
+    render_scale: int = 1,
+    surface_detail: dict | None = None,
 ) -> None:
     """Capture an image and pose with an optional skeleton per placement and light."""
     import torch
@@ -165,7 +181,8 @@ def collect_dog_pose_dataset(
 
     task = env.unwrapped
     robot = task.scene["robot"]
-    terrain_path, set_sunlight = _fixed_view(env)
+    terrain_path = _configure_fixed_camera(env)
+    set_sunlight = _sunlight_setter(env)
 
     ground_z = {
         distance: _terrain_height(terrain_path, 0.0, -distance)
@@ -226,6 +243,9 @@ def collect_dog_pose_dataset(
         prepare_frame=prepare_frame,
         samples=samples,
         export_skeleton=export_skeleton,
+        render_scale=render_scale,
+        surface_detail=surface_detail,
+        rock_clearings=[(0.0, -distance, 1.25) for distance in ground_z],
     )
 
 
@@ -241,6 +261,8 @@ def collect_dog_pose_sequence(
     warmup: int,
     start_xy: tuple[float, float] | None = None,
     export_skeleton: bool = True,
+    render_scale: int = 1,
+    surface_detail: dict | None = None,
 ) -> None:
     """Animate the robot and sun in a calibrated camera's fixed field of view."""
     import torch
@@ -249,7 +271,8 @@ def collect_dog_pose_sequence(
     from srb.utils.math import rpy_to_quat
 
     robot = env.unwrapped.scene["robot"]
-    terrain_path, set_sunlight = _fixed_view(env)
+    terrain_path = _configure_fixed_camera(env)
+    set_sunlight = _sunlight_setter(env)
     rest_joints = robot.data.default_joint_pos.torch
     joint_velocity = torch.zeros_like(rest_joints)
     root_velocity = rest_joints.new_zeros((1, 6))
@@ -272,12 +295,21 @@ def collect_dog_pose_sequence(
     def ground_height(x: float, y: float) -> float:
         return _terrain_height(terrain_path, x, y)
 
+    def position_at_angle(angle: float) -> tuple[float, float]:
+        sway_angle = 2.0 * angle + sway
+        return (
+            x_radius * cos(angle) + 0.12 * sin(sway_angle) + offset_x,
+            _CAMERA_LOOK_Y_M
+            + y_radius * sin(angle)
+            + 0.12 * cos(sway_angle)
+            + offset_y,
+        )
+
     def prepare_frame(index: int) -> None:
         time_s = index / fps
         angle = phase + turn_rate * time_s
         sway_angle = 2.0 * angle + sway
-        x = x_radius * cos(angle) + 0.12 * sin(sway_angle) + offset_x
-        y = _CAMERA_LOOK_Y_M + y_radius * sin(angle) + 0.12 * cos(sway_angle) + offset_y
+        x, y = position_at_angle(angle)
         vx = turn_rate * (-x_radius * sin(angle) + 0.24 * cos(sway_angle))
         vy = turn_rate * (y_radius * cos(angle) - 0.24 * sin(sway_angle))
         yaw = atan2(vy, vx)
@@ -307,6 +339,15 @@ def collect_dog_pose_sequence(
         )
         samples.append(sample)
 
+    # The curve repeats after one turn. Its root moves at most 0.11 m from
+    # the nearest sampled centre, leaving room for feet and rock edges.
+    sweep = min(tau, abs(turn_rate) * (count - 1) / fps)
+    segments = max(1, ceil(sweep / 0.12))
+    signed_sweep = copysign(sweep, turn_rate)
+    rock_clearings = [
+        (*position_at_angle(phase + signed_sweep * i / segments), 1.25)
+        for i in range(segments + 1)
+    ]
     _capture_fixed_dataset(
         env,
         sim_app,
@@ -317,6 +358,9 @@ def collect_dog_pose_sequence(
         prepare_frame=prepare_frame,
         samples=samples,
         export_skeleton=export_skeleton,
+        render_scale=render_scale,
+        surface_detail=surface_detail,
+        rock_clearings=rock_clearings,
         sequence_metadata={
             "fps": fps,
             "seed": seed,

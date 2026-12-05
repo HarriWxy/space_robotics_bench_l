@@ -53,6 +53,32 @@ def _prepare_scenery_region_defaults(task_cfg_cls: type, env_cfg_dict: dict) -> 
     env_cfg_dict["scenery"] = scenery_cfg
 
 
+def _schema_for_selected_scenery(
+    task_cfg_cls: type, cfg: dict[str, Any], registered_cfg: dict[str, Any]
+) -> dict[str, Any]:
+    """Expose a selected real terrain's fields for composed YAML validation."""
+    from srb.hydra.resolve import _is_scenery_field, _named_real_terrain_class
+    from srb.hydra.type_resolution import get_type_hints_safe
+
+    scenery = _registered_node(cfg, "env.scenery")
+    if not isinstance(scenery, Mapping) or not _is_scenery_field(
+        get_type_hints_safe(task_cfg_cls).get("scenery")
+    ):
+        return registered_cfg
+    terrain_cls = _named_real_terrain_class(scenery.get("name"))
+    if terrain_cls is None:
+        return registered_cfg
+
+    env_schema = registered_cfg["env"]
+    scenery_schema = {"name": None}
+    scenery_schema.update(
+        {key: None for key in terrain_cls.model_fields if key != "asset_cfg"}
+    )
+    if isinstance(env_schema.get("scenery"), Mapping):
+        scenery_schema.update(env_schema["scenery"])
+    return {**registered_cfg, "env": {**env_schema, "scenery": scenery_schema}}
+
+
 def _nullable_mapping_paths(
     task_cfg_cls: type, registered_cfg: Mapping[str, Any]
 ) -> set[str]:
@@ -429,7 +455,9 @@ def hydra_task_config(
                 )
                 validate_cfg_schema(
                     hydra_cfg,
-                    registered_cfg,
+                    _schema_for_selected_scenery(
+                        task_cfg_cls, hydra_cfg, registered_cfg
+                    ),
                     nullable_mapping_paths=_nullable_mapping_paths(
                         task_cfg_cls, registered_cfg
                     ),

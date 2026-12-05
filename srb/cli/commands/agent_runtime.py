@@ -1144,6 +1144,7 @@ def _capture_snapshot(
     export_pose: bool = False,
     export_skeleton: bool = False,
     prepare_fixed_view_frame: Callable[[int], None] | None = None,
+    render_scale: int = 1,
 ) -> None:
     from math import cos, sin, tau
 
@@ -1176,7 +1177,7 @@ def _capture_snapshot(
     if calibration is not None and prepare_fixed_view_frame is not None:
         from srb.cli.commands.agent_snapshot_reprojection import SnapshotReprojection
 
-        reprojection = SnapshotReprojection(calibration)
+        reprojection = SnapshotReprojection(calibration, render_scale=render_scale)
     if calibration is None:
         resolution = getattr(viewer, "resolution", None) or (1280, 720)
         width, height = int(resolution[0]), int(resolution[1])
@@ -1210,7 +1211,10 @@ def _capture_snapshot(
     target = Gf.Vec3d(*lookat)
     dx, dy = eye[0] - lookat[0], eye[1] - lookat[1]
 
-    rp = rep.create.render_product(cam.GetPath().pathString, (width, height))
+    render_resolution = (
+        reprojection.render_size if reprojection is not None else (width, height)
+    )
+    rp = rep.create.render_product(cam.GetPath().pathString, render_resolution)
     rgb_annot = None
     camera_annot = None
 
@@ -1316,9 +1320,16 @@ def _capture_snapshot(
                 except Exception as exc:  # noqa: BLE001
                     logging.debug("Snapshot annotator detach cleanup failed: %s", exc)
         try:
-            rp.destroy()
+            # Publish the annotator node removals before Hydra destroys the
+            # render product and drops queued Fabric USD notices.
+            update_app_without_physics(sim_app)
         except Exception as exc:  # noqa: BLE001
-            logging.debug("Snapshot render product cleanup failed: %s", exc)
+            logging.debug("Snapshot annotator cleanup update failed: %s", exc)
+        finally:
+            try:
+                rp.destroy()
+            except Exception as exc:  # noqa: BLE001
+                logging.debug("Snapshot render product cleanup failed: %s", exc)
 
 
 _dispatch_agent_workflow = _dispatch_cli.dispatch_agent_workflow

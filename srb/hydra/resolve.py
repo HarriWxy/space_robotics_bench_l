@@ -17,6 +17,7 @@ from srb.hydra._type_utils import (
 from srb.hydra.type_resolution import get_type_hints_safe
 
 if TYPE_CHECKING:
+    from srb.assets.scenery.real_terrain import RealTerrain
     from srb.core.asset import (
         AssetVariant,
         Manipulator,
@@ -376,6 +377,20 @@ def _is_scenery_field(field_type: Any) -> bool:
     )
 
 
+def _named_real_terrain_class(selector: Any) -> type[RealTerrain] | None:
+    """Find a named terrain's model without instantiating or baking it."""
+    if not isinstance(selector, str):
+        return None
+
+    from srb.assets.scenery.real_terrain import RealTerrain
+    from srb.core.asset import SceneryRegistry
+
+    if selector == RealTerrain.name():
+        return RealTerrain
+    cls = SceneryRegistry.get_by_name(selector)
+    return cls if cls is not None and issubclass(cls, RealTerrain) else None
+
+
 def _mapping_value_changed(value: dict[str, Any], declared: Any, key: str) -> bool:
     if key not in value:
         return False
@@ -697,6 +712,9 @@ class AssetResolver:
             return None
         if _region_selection_requested(value) or value.get("body") is not None:
             return None
+        variant = _asset_variant_from_selector(value.get("name"))
+        if variant is None:
+            return None
         # Collapse only registration-added empty keys; preserve other fields for
         # normal validation instead of hiding changed or invalid overrides.
         unsupported = sorted(
@@ -709,7 +727,7 @@ class AssetResolver:
                 "AssetVariant scenery selector has unsupported Hydra fields: "
                 f"{unsupported}"
             )
-        return _asset_variant_from_selector(value.get("name"))
+        return variant
 
     def _explicit_under(self, path: tuple[str, ...]) -> frozenset[tuple[str, ...]]:
         depth = len(path)

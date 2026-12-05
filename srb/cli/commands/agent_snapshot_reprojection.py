@@ -15,13 +15,18 @@ class SnapshotReprojection:
 
     focal_length = 24.0
 
-    def __init__(self, calibration: SnapshotCalibration) -> None:
+    def __init__(
+        self, calibration: SnapshotCalibration, *, render_scale: int = 1
+    ) -> None:
         import cv2
 
         width, height = calibration.image_size
         if min(width, height) < 3:
             raise ValueError("Snapshot reprojection needs at least 3×3 pixels.")
+        if render_scale < 1:
+            raise ValueError("Snapshot render scale must be at least one.")
         self._size = (height, width)
+        self.render_size = (width * render_scale, height * render_scale)
 
         rows, cols = np.indices(self._size, dtype=np.float64)
         pixels = np.stack((cols, rows), axis=-1).reshape(-1, 1, 2)
@@ -52,8 +57,11 @@ class SnapshotReprojection:
         """Sample RGB using the actual camera matrix reported by Replicator."""
         import cv2
 
-        if rgb.shape[:2] != self._size:
-            raise ValueError("Pinhole render size does not match the calibration.")
+        width, height = self.render_size
+        if rgb.shape[:2] != (height, width):
+            raise ValueError(
+                "Pinhole render size does not match the requested resolution."
+            )
         if self._source_maps is None or not np.array_equal(
             self._source_intrinsics, source_intrinsics
         ):
@@ -65,7 +73,6 @@ class SnapshotReprojection:
                 - 0.5
             )
             map_x, map_y = np.moveaxis(source_pixels, -1, 0)
-            height, width = self._size
             if not (
                 np.isfinite(source_pixels).all()
                 and 0 <= map_x.min() <= map_x.max() <= width - 1
