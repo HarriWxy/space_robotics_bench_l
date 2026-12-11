@@ -309,7 +309,7 @@ def add_interface_args(
     snapshot_group.add_argument(
         "--snapshot-skeleton",
         help=(
-            "Save a ShousuoDog skeleton overlay as <name>.skeleton.png "
+            "Save a ShousuoDog or LYSD501 skeleton overlay as <name>.skeleton.png "
             "using the same snapshot frame. Needs --snapshot."
         ),
         action="store_true",

@@ -10,25 +10,51 @@ import numpy as np
 
 
 @dataclass
+class _PatchTint:
+    roi: tuple[slice, slice]
+    rgb_gain: np.ndarray
+
+    def apply(self, albedo_bgr: np.ndarray) -> None:
+        """Tint the local sRGB atlas region in linear light."""
+        pixels = albedo_bgr[self.roi]
+        codes = np.arange(256, dtype=np.float32) / 255.0
+        linear = np.where(
+            codes <= 0.04045, codes / 12.92, ((codes + 0.055) / 1.055) ** 2.4
+        )
+        tinted = linear[pixels] * self.rgb_gain[..., ::-1]
+        srgb = np.where(
+            tinted <= 0.0031308, 12.92 * tinted, 1.055 * tinted ** (1 / 2.4) - 0.055
+        )
+        pixels[:] = np.rint(np.clip(srgb, 0.0, 1.0) * 255).astype(np.uint8)
+
+
+_NEUTRAL_RGB = (1.0, 1.0, 1.0)
+
+
+@dataclass
 class MeasuredGroundPatch:
     height_m: np.ndarray
     texel_size_m: float
     center_xy_m: np.ndarray
     source: str
     relative_reflectance: np.ndarray | None
+    soil_rgb_gain: tuple[float, float, float] = _NEUTRAL_RGB
+    exposed_rgb_gain: tuple[float, float, float] = _NEUTRAL_RGB
+    input_file: str | None = None
 
     @classmethod
     def load(cls, path: Path) -> MeasuredGroundPatch:
         """Load a north-up, regularly spaced grid of detrended heights in metres."""
         required = {"height_m", "texel_size_m", "center_xy_m", "source"}
+        optional = {"relative_reflectance", "soil_rgb_gain", "exposed_rgb_gain"}
         try:
             if not is_zipfile(path):
                 raise ValueError("expected an NPZ archive")
             with np.load(path, allow_pickle=False) as data:
                 keys = set(data.files)
-                if not required <= keys or keys - (required | {"relative_reflectance"}):
+                if not required <= keys or keys - (required | optional):
                     raise ValueError(
-                        f"expected {sorted(required)} and optional relative_reflectance"
+                        f"expected {sorted(required)} with optional {sorted(optional)}"
                     )
                 height = data["height_m"]
                 if (
@@ -76,12 +102,32 @@ class MeasuredGroundPatch:
                             "relative_reflectance must match height_m and contain finite linear ratios in [0, 4]"
                         )
                     ratio = ratio.astype(np.float32, copy=False)
+
+                def rgb_gain(name: str) -> tuple[float, float, float]:
+                    if name not in data:
+                        return _NEUTRAL_RGB
+                    gain = data[name]
+                    if (
+                        gain.shape != (3,)
+                        or gain.dtype.kind not in "fiu"
+                        or not np.isfinite(gain).all()
+                        or gain.min() < 0
+                        or gain.max() > 4
+                    ):
+                        raise ValueError(
+                            f"{name} must be three finite linear RGB gains in [0, 4]"
+                        )
+                    return float(gain[0]), float(gain[1]), float(gain[2])
+
                 result = cls(
                     height.astype(np.float32, copy=False),
                     float(spacing),
                     center.astype(float),
                     str(source).strip(),
                     ratio,
+                    rgb_gain("soil_rgb_gain"),
+                    rgb_gain("exposed_rgb_gain"),
+                    Path(path).name,
                 )
                 if not np.isfinite(result.bounds).all():
                     raise ValueError("the metric footprint is too large")
@@ -96,8 +142,8 @@ class MeasuredGroundPatch:
         half = np.asarray(self.height_m.shape[::-1]) * self.texel_size_m / 2
         return np.stack((self.center_xy_m - half, self.center_xy_m + half))
 
-    def metadata(self) -> dict:
-        return {
+    def metadata(self, *, visual_only: bool = True) -> dict:
+        result = {
             "source": self.source,
             "size_px": list(self.height_m.shape[::-1]),
             "texel_size_m": self.texel_size_m,
@@ -105,8 +151,16 @@ class MeasuredGroundPatch:
             "center_xy_m": self.center_xy_m.tolist(),
             "height": "detrended_relative_metres",
             "has_relative_reflectance": self.relative_reflectance is not None,
-            "visual_only": True,
+            "visual_only": visual_only,
         }
+        if self.input_file is not None:
+            result["input_file"] = self.input_file
+        if self.soil_rgb_gain != _NEUTRAL_RGB or self.exposed_rgb_gain != _NEUTRAL_RGB:
+            result["artistic_color_linear_rgb"] = {
+                "soil": list(self.soil_rgb_gain),
+                "exposed": list(self.exposed_rgb_gain),
+            }
+        return result
 
     def blend(
         self,
@@ -117,7 +171,8 @@ class MeasuredGroundPatch:
         west: float,
         north: float,
         spacing: float,
-    ) -> None:
+        relief: np.ndarray | None = None,
+    ) -> _PatchTint | None:
         """Replace local material detail once, sampling at atlas texel centres."""
         import cv2
 
@@ -188,6 +243,11 @@ class MeasuredGroundPatch:
         # atlas clips one side. Blending slopes keeps vertical offsets from
         # producing a fictitious bank around the feathered boundary.
         height = prefilter(self.height_m)
+        if relief is not None:
+            # Samples have their own vertical datum. Retain the broad synthetic
+            # grade and feather metric height residuals into the surrounding bed.
+            target_height = base(relief) + sample(height) - float(np.median(height))
+            relief[roi] += fade * (target_height - relief[roi])
         for axis, (slope, extent) in enumerate(zip(slopes, extents[::-1], strict=True)):
             target = base(slope)
             if height.shape[axis] > 1:
@@ -207,3 +267,28 @@ class MeasuredGroundPatch:
             )
         brightness[roi] += fade * (255.0 * gray - brightness[roi])
         roughness[roi] = np.rint((1 - fade) * roughness[roi] + fade * base(roughness))
+
+        if self.soil_rgb_gain == _NEUTRAL_RGB and self.exposed_rgb_gain == _NEUTRAL_RGB:
+            return None
+
+        soil = np.asarray(self.soil_rgb_gain, dtype=np.float32)
+        exposed = np.asarray(self.exposed_rgb_gain, dtype=np.float32)
+        gain = soil
+        if self.soil_rgb_gain != self.exposed_rgb_gain:
+            # Use roughness of the measured surface as an artistic exposure
+            # mask. All distances below are metres; the acquisition light
+            # direction and the scene sun do not enter the calculation.
+            step_x, step_y = extents / height.shape[::-1]
+
+            def smooth(field: np.ndarray, radius_m: float) -> np.ndarray:
+                radius = min(radius_m, 0.2 * extents.min())
+                return cv2.GaussianBlur(
+                    field, (0, 0), radius / step_x, sigmaY=radius / step_y
+                )
+
+            residual = height - smooth(height, 0.14)
+            rms = sample(np.sqrt(np.maximum(smooth(residual * residual, 0.10), 0)))
+            exposure = np.clip((rms - 0.0025) / (0.012 - 0.0025), 0, 1)
+            exposure *= exposure * (3 - 2 * exposure)
+            gain = soil + exposure[..., None] * (exposed - soil)
+        return _PatchTint(roi, 1 + fade[..., None] * (gain - 1))

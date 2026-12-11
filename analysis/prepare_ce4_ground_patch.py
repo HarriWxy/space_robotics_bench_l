@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import re
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import cv2
 import numpy as np
@@ -54,17 +56,47 @@ def estimate_relative_reflectance(
     ).astype(np.float32)
 
 
-def prepare(args: argparse.Namespace) -> None:
+def prepare(
+    args: argparse.Namespace,
+    *,
+    soil_rgb_gain: tuple[float, ...] | None = None,
+    exposed_rgb_gain: tuple[float, ...] | None = None,
+) -> None:
     def raster(path: Path, kind: str) -> str:
+        name = f"CE-4_Day 9 & 10_{kind}_5 mm.tif"
+        if path.is_dir():
+            for candidate in (path / name, path / kind / name):
+                if candidate.is_file():
+                    return str(candidate)
+            raise ValueError(f"Cannot find {name} under {path}.")
         if path.suffix.lower() == ".zip":
-            member = f"{kind}/CE-4_Day 9 & 10_{kind}_5 mm.tif"
-            return f"/vsizip/{path.resolve()}/{member}"
+            return f"/vsizip/{path.resolve()}/{kind}/{name}"
         return str(path)
 
     col, row = args.origin_px
     side = args.side_px
-    if min(col, row) < 0 or side < 2 or not np.isfinite(args.center_xy_m).all():
+    if (
+        any(type(i) is not int for i in (col, row, side))
+        or min(col, row) < 0
+        or side < 2
+        or np.shape(args.center_xy_m) != (2,)
+        or not np.isfinite(args.center_xy_m).all()
+    ):
         raise ValueError("Check the source window and scene centre.")
+    gains = {}
+    for name, value in (
+        ("soil_rgb_gain", soil_rgb_gain),
+        ("exposed_rgb_gain", exposed_rgb_gain),
+    ):
+        if value is not None:
+            gain = np.asarray(value, dtype=np.float32)
+            if (
+                gain.shape != (3,)
+                or not np.isfinite(gain).all()
+                or not np.all((0 <= gain) & (gain <= 4))
+            ):
+                raise ValueError(f"{name} must be three linear RGB gains in [0, 4].")
+            gains[name] = gain
     window = Window(col, row, side, side)
     with (
         rasterio.open(raster(args.dom, "DOM")) as dom,
@@ -119,6 +151,13 @@ def prepare(args: argparse.Namespace) -> None:
         **fields,
         relative_reflectance=ratio,
     )
+    if gains:
+        np.savez_compressed(
+            args.output / "patch_color.npz",
+            **fields,
+            relative_reflectance=ratio,
+            **gains,
+        )
     Image.fromarray(np.moveaxis(photo.data, 0, -1)).save(args.output / "orthophoto.png")
     with rasterio.open(
         args.output / "survey_height.tif",
@@ -159,23 +198,84 @@ def prepare(args: argparse.Namespace) -> None:
         "reflectance_estimate": "Optional, uncalibrated grayscale multiplier. Assumed sRGB decoding, robust log-luminance versus local slopes, attenuation of shadows, 0.18 m local exposure correction, and capped contrast. Absolute albedo and fine-scale shadow separation are unknown.",
         "estimated_reflectance_ratio_range": [float(ratio.min()), float(ratio.max())],
     }
+    if gains:
+        info["artistic_color_linear_rgb"] = {
+            name.removesuffix("_rgb_gain"): value.tolist()
+            for name, value in gains.items()
+        }
     (args.output / "source.json").write_text(json.dumps(info, indent=2) + "\n")
+
+
+def prepare_regions(args: argparse.Namespace) -> None:
+    regions = json.loads(args.regions.read_text())
+    if not isinstance(regions, dict) or not regions:
+        raise ValueError("Expected a JSON object with one entry per named region.")
+    keys = {"origin_px", "side_px", "center_xy_m", "soil_rgb_gain", "exposed_rgb_gain"}
+    for name, settings in regions.items():
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or not isinstance(settings, dict):
+            raise ValueError(f"Invalid region entry: {name!r}")
+        if set(settings) != keys or any(value is None for value in settings.values()):
+            raise ValueError(f"Region {name!r} must define {sorted(keys)}.")
+    # Complete all crop and palette checks before publishing any of the regions.
+    args.output.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=args.output) as work:
+        staging = Path(work)
+        for name, settings in regions.items():
+            crop = argparse.Namespace(
+                dom=args.dom,
+                dtm=args.dtm,
+                output=staging / name,
+                origin_px=settings["origin_px"],
+                side_px=settings["side_px"],
+                center_xy_m=settings["center_xy_m"],
+            )
+            prepare(
+                crop,
+                soil_rgb_gain=settings["soil_rgb_gain"],
+                exposed_rgb_gain=settings["exposed_rgb_gain"],
+            )
+        files = list(staging.glob("*/*"))
+        for file in files:
+            target = args.output / file.relative_to(staging)
+            target.parent.mkdir(exist_ok=True)
+            if target.is_dir() or target.parent.is_symlink():
+                raise ValueError(f"Cannot publish crop file at {target}.")
+        for file in files:
+            file.replace(args.output / file.relative_to(staging))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--dom", required=True, type=Path, help="DOM GeoTIFF or original DOM.zip"
+        "--dom",
+        required=True,
+        type=Path,
+        help="DOM GeoTIFF, extracted folder, or DOM.zip",
     )
     parser.add_argument(
-        "--dtm", required=True, type=Path, help="DTM GeoTIFF or original DTM.zip"
+        "--dtm",
+        required=True,
+        type=Path,
+        help="DTM GeoTIFF, extracted folder, or DTM.zip",
     )
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--origin-px", nargs=2, type=int, metavar=("COL", "ROW"))
+    parser.add_argument("--side-px", type=int)
+    parser.add_argument("--center-xy-m", nargs=2, type=float, metavar=("X", "Y"))
     parser.add_argument(
-        "--origin-px", nargs=2, type=int, default=(470, 710), metavar=("COL", "ROW")
+        "--regions",
+        type=Path,
+        help="Read crop windows, scene positions, and RGB gains from a JSON file.",
     )
-    parser.add_argument("--side-px", type=int, default=640)
-    parser.add_argument(
-        "--center-xy-m", nargs=2, type=float, default=(2.3, -2.6), metavar=("X", "Y")
-    )
-    prepare(parser.parse_args())
+    args = parser.parse_args()
+    if args.regions:
+        if any(i is not None for i in (args.origin_px, args.side_px, args.center_xy_m)):
+            parser.error(
+                "Set origin, size and scene centre in the file supplied to --regions."
+            )
+        prepare_regions(args)
+    else:
+        args.origin_px = args.origin_px or (470, 710)
+        args.side_px = 640 if args.side_px is None else args.side_px
+        args.center_xy_m = args.center_xy_m or (2.3, -2.6)
+        prepare(args)

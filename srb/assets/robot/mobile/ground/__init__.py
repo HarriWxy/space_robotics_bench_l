@@ -3,6 +3,7 @@ from .cadre import Cadre  # noqa: F401
 from .cassie import Cassie  # noqa: F401
 from .husky import Husky  # noqa: F401
 from .leo_rover import LeoRover  # noqa: F401
+from .lysd501 import Lysd501 as Lysd501
 from .mars_rover import MarsRover  # noqa: F401
 from .nifty import Nifty  # noqa: F401
 from .open_source_rover import OpenSourceRover  # noqa: F401

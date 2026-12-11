@@ -1,0 +1,50 @@
+mdl 1.7;
+
+import ::state::*;
+import ::math::*;
+import ::OmniPBRBase::OmniPBRBase;
+import ::OmniPBR_ClearCoat::add_detail_normal;
+import ::nvidia::core_definitions::hextiling_file_texture;
+import ::nvidia::core_definitions::hextiling_normalmap_texture;
+import .::LunarRegolithGround::*;
+
+// Both the grain reflectance and its fine normal map use the same tangent UVs.
+export material LunarRegolith(
+    uniform texture_2d diffuse_texture = texture_2d(),
+    uniform texture_2d normalmap_texture = texture_2d(),
+    uniform texture_2d detail_normalmap_texture = texture_2d(),
+    uniform texture_2d grain_texture = texture_2d(),
+    uniform texture_2d reflectionroughness_texture = texture_2d(),
+    uniform texture_2d ao_texture = texture_2d(),
+    uniform texture_2d distant_diffuse_texture = texture_2d(),
+    uniform texture_2d distant_normal_texture = texture_2d(),
+    uniform texture_2d distant_roughness_texture = texture_2d(),
+    uniform texture_2d distant_ao_texture = texture_2d(),
+    uniform float2 distant_uv_scale = float2(1.0),
+    uniform float2 distant_uv_offset = float2(0.0),
+    uniform float atlas_edge_uv = 0.04,
+    uniform float distant_gray_center = 0.13,
+    uniform float2 detail_texture_scale = float2(1.0),
+    uniform float detail_bump_factor = 0.0,
+    uniform float grain_contrast = 0.0
+) = let {
+    float3 uvw = state::texture_coordinate(0);
+    LunarRegolithGround::ground_sample ground = LunarRegolithGround::sample_ground(float2(uvw.x, uvw.y),
+        diffuse_texture, normalmap_texture, reflectionroughness_texture, ao_texture,
+        distant_diffuse_texture, distant_normal_texture, distant_roughness_texture,
+        distant_ao_texture, distant_uv_scale, distant_uv_offset, atlas_edge_uv, distant_gray_center);
+    // Both lookups use the same randomized rotations, translations and blend
+    // weights. A fixed unit scale keeps the metric grain size, even in transitions.
+    color grain = ::nvidia::core_definitions::hextiling_file_texture(grain_texture, repeat: detail_texture_scale,
+        scale: 0.0, falloff_contrast: 0.0);
+    float3 grain_normal = ::nvidia::core_definitions::hextiling_normalmap_texture(detail_normalmap_texture,
+        repeat: detail_texture_scale, scale: 0.0, strength: detail_bump_factor, flip_g: false);
+    float3 n = ground.tangent_normal;
+    float3 ground_normal = math::normalize(state::texture_tangent_u(0) * n.x
+        + state::texture_tangent_v(0) * n.y + state::normal() * n.z);
+    float variation = (math::luminance(grain) * 255.0 - 128.0) / 42.0;
+} in ::OmniPBRBase::OmniPBRBase(
+    diffuse_reflection_color: ground.albedo * ground.ao * (1.0 + grain_contrast * variation),
+    specular_reflection_aniso_roughness: float2(ground.roughness),
+    geometry_normal: ::OmniPBR_ClearCoat::add_detail_normal(grain_normal, ground_normal)
+);

@@ -1,4 +1,4 @@
-"""Render the Apollo 17 scene with ShousuoDog and a lander in one view."""
+"""Render the Apollo 17 scene with the selected dog and a lander in one view."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ def capture_lunar_overview(
         _sunlight_setter,
         _terrain_height,
     )
+    from srb.cli.commands.agent_snapshot_gait import dog_geometry
     from srb.cli.commands.agent_snapshot_rocks import scatter_overview_rocks
     from srb.utils.path import SRB_ASSETS_DIR_SRB_ROBOT
 
@@ -69,9 +70,12 @@ def capture_lunar_overview(
     _style_lander_roof(lander)
 
     robot = task.scene["robot"]
+    drop_height = dog_geometry(robot.cfg.spawn.usd_path).drop_height
     pose = robot.data.default_root_state.torch[:, :7].clone()
     x, y = robot.data.root_link_pose_w.torch[0, :2].tolist()
-    pose[0, :3] = pose.new_tensor([x, y, _terrain_height(terrain_path, x, y) + 0.62])
+    pose[0, :3] = pose.new_tensor(
+        [x, y, _terrain_height(terrain_path, x, y) + drop_height]
+    )
     joints = robot.data.default_joint_pos.torch.clone()
     robot.reset()
     robot.write_root_pose_to_sim_index(root_pose=pose)

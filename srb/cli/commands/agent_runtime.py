@@ -17,6 +17,7 @@ from srb.cli.commands._hydra_exit import (
     exit_nonzero_if_failed,
     invoke_hydra_entrypoint,
 )
+from srb.cli.commands.agent_snapshot_render import DOG_HORIZONTAL_FOV_DEG
 from srb.interfaces.runtime import EnvInterfaceWrapper
 from srb.utils.path import DEFAULT_DATETIME_FORMAT, SRB_LOGS_DIR, new_eval_logdir
 from srb.utils.redaction import redact_secret_arguments
@@ -811,14 +812,16 @@ def _run_agent_with_env(
             getattr(env_cfg, "particles", False),
         )
 
-        # Annotated and batch captures use the configured publication path so
-        # RTX can see the settled articulation state on PhysX GPU.
-        if (
-            snapshot_path
-            and snapshot_count == 1
-            and not (snapshot_pose or snapshot_skeleton)
-            and calibration is None
-            and snapshot_camera is None
+        # CPU PhysX publishes settled links to USD. Reading them from Fabric
+        # can leave the render at the spawn pose while labels use live physics.
+        if snapshot_path and (
+            not physx_gpu
+            or (
+                snapshot_count == 1
+                and not (snapshot_pose or snapshot_skeleton)
+                and calibration is None
+                and snapshot_camera is None
+            )
         ):
             env_cfg.sim.use_fabric = False
 
@@ -1145,18 +1148,34 @@ def _capture_snapshot(
     export_skeleton: bool = False,
     prepare_fixed_view_frame: Callable[[int], None] | None = None,
     render_scale: int = 1,
+    dog_view_directory: Path | None = None,
+    dog_camera_pitch_deg: float = 0.0,
+    dog_camera_hfov_deg: float = DOG_HORIZONTAL_FOV_DEG,
+    frame_range: tuple[int, int] | None = None,
 ) -> None:
+    from contextlib import ExitStack
     from math import cos, sin, tau
 
-    import numpy as np
-    import omni.replicator.core as rep
     import omni.usd
-    from PIL import Image
     from pxr import Gf, UsdGeom
 
+    from srb.cli.commands.agent_snapshot_render import (
+        dog_front_camera,
+        save_snapshot_view,
+        snapshot_annotators,
+        snapshot_history_frames,
+    )
     from srb.core.scene_introspection import viewer_pose_w
-    from srb.utils import logging
     from srb.utils.isaacsim import update_app_without_physics
+
+    start, stop = frame_range if frame_range is not None else (0, count)
+    if frame_range is not None and not 0 <= start < stop <= count:
+        raise ValueError(f"Invalid frame range [{start}, {stop}) for {count} frames")
+    updates_per_frame = max(int(warmup), 1)
+    # Rebuild temporal exposure and sampling history at trajectory shard boundaries.
+    render_start = start
+    if start and prepare_fixed_view_frame is not None:
+        render_start = max(0, start - snapshot_history_frames(updates_per_frame))
 
     unwrapped = env.unwrapped
     stage = omni.usd.get_context().get_stage()
@@ -1172,7 +1191,6 @@ def _capture_snapshot(
         prim_path, mounted_transform = resolve_snapshot_mount(
             unwrapped, stage, camera_name
         )
-    distortion = None
     reprojection = None
     if calibration is not None and prepare_fixed_view_frame is not None:
         from srb.cli.commands.agent_snapshot_reprojection import SnapshotReprojection
@@ -1183,7 +1201,6 @@ def _capture_snapshot(
         width, height = int(resolution[0]), int(resolution[1])
     else:
         width, height = calibration.image_size
-        distortion = calibration.distortion_coefficients
 
     if calibration is not None and reprojection is None:
         cam = calibration.spawn_camera(prim_path)
@@ -1214,23 +1231,43 @@ def _capture_snapshot(
     render_resolution = (
         reprojection.render_size if reprojection is not None else (width, height)
     )
-    rp = rep.create.render_product(cam.GetPath().pathString, render_resolution)
-    rgb_annot = None
-    camera_annot = None
-
-    try:
-        rgb_annot = rep.AnnotatorRegistry.get_annotator("rgb")
-        rgb_annot.attach([rp])
-        if export_pose or export_skeleton or reprojection is not None:
-            camera_annot = rep.AnnotatorRegistry.get_annotator("camera_params")
-            camera_annot.attach([rp])
+    with ExitStack() as views:
+        fixed = views.enter_context(
+            snapshot_annotators(
+                sim_app,
+                prim_path,
+                render_resolution,
+                camera_params=export_pose
+                or export_skeleton
+                or reprojection is not None,
+            )
+        )
+        dog = None
+        if dog_view_directory is not None:
+            dog_path = views.enter_context(
+                dog_front_camera(
+                    unwrapped,
+                    stage,
+                    width / height,
+                    pitch_deg=dog_camera_pitch_deg,
+                    horizontal_fov_deg=dog_camera_hfov_deg,
+                )
+            )
+            dog = views.enter_context(
+                snapshot_annotators(
+                    sim_app,
+                    dog_path,
+                    (width * render_scale, height * render_scale),
+                    camera_params=True,
+                )
+            )
 
         # Publish the final PhysX link transforms after no-render settling,
         # before freezing physics and letting the camera accumulate samples.
-        for index in range(count):
+        for index in range(render_start, stop):
             if prepare_fixed_view_frame is not None:
                 prepare_fixed_view_frame(index)
-            if index == 0 or prepare_fixed_view_frame is not None:
+            if index == start or prepare_fixed_view_frame is not None:
                 unwrapped.sim.forward()
             if mounted_transform is None:
                 angle = tau * index / count if prepare_fixed_view_frame is None else 0.0
@@ -1243,93 +1280,29 @@ def _capture_snapshot(
                 view = Gf.Matrix4d()
                 view.SetLookAt(Gf.Vec3d(*view_eye), target, Gf.Vec3d(*up))
                 xf_op.Set(view.GetInverse())
-            update_app_without_physics(sim_app, max(int(warmup), 1))
-            frame = rgb_annot.get_data()
-            if frame is None or getattr(frame, "size", 0) == 0:
-                raise RuntimeError(
-                    "RGB annotator returned no data — snapshot capture needs "
-                    "--enable_cameras (camera rendering active)."
-                )
-            arr = np.asarray(frame)
-            if arr.ndim == 3 and arr.shape[-1] >= 3:
-                arr = arr[..., :3]
-
+            update_app_without_physics(sim_app, updates_per_frame)
+            if index < start:
+                continue
             out = output
             if count > 1:
                 out = output.with_name(f"{output.stem}_{index:06d}{output.suffix}")
-            pose_json = None
-            skeleton_image = None
-            if camera_annot is not None:
-                from srb.cli.commands.agent_snapshot_pose import (
-                    snapshot_camera_calibration,
-                    snapshot_pose_json,
+            save_snapshot_view(
+                unwrapped.scene,
+                out,
+                fixed,
+                calibration=calibration,
+                reprojection=reprojection,
+                export_pose=export_pose,
+                export_skeleton=export_skeleton,
+            )
+            if dog is not None:
+                save_snapshot_view(
+                    unwrapped.scene,
+                    dog_view_directory / out.name,
+                    dog,
+                    export_pose=True,
+                    resize=(width, height),
                 )
-
-                camera_from_world, intrinsics = snapshot_camera_calibration(
-                    camera_annot.get_data(),
-                    arr.shape[:2],
-                    calibrated_intrinsics=(
-                        calibration.intrinsics
-                        if calibration is not None and reprojection is None
-                        else None
-                    ),
-                )
-                if reprojection is not None and calibration is not None:
-                    arr = reprojection.remap(arr, intrinsics)
-                    intrinsics = calibration.intrinsics
-                image = Image.fromarray(arr.astype("uint8"))
-                if export_pose:
-                    pose_json = snapshot_pose_json(
-                        unwrapped.scene,
-                        out.name,
-                        arr.shape[:2],
-                        camera_from_world,
-                        intrinsics,
-                        distortion=distortion,
-                    )
-                if export_skeleton:
-                    from srb.cli.commands.agent_snapshot_skeleton import (
-                        draw_shousuo_skeleton,
-                    )
-
-                    skeleton_image = draw_shousuo_skeleton(
-                        image,
-                        unwrapped.scene,
-                        camera_from_world,
-                        intrinsics,
-                        distortion=distortion,
-                    )
-            else:
-                image = Image.fromarray(arr.astype("uint8"))
-            out.parent.mkdir(parents=True, exist_ok=True)
-            image.save(out)
-            logging.info(f"Saved snapshot ({width}x{height}) to {out}")
-            if pose_json is not None:
-                pose_path = out.with_suffix(".pose.json")
-                pose_path.write_text(pose_json, encoding="utf-8")
-                logging.info(f"Saved snapshot pose ground truth to {pose_path}")
-            if skeleton_image is not None:
-                skeleton_path = out.with_suffix(".skeleton.png")
-                skeleton_image.save(skeleton_path)
-                logging.info(f"Saved snapshot skeleton overlay to {skeleton_path}")
-    finally:
-        for annotator in (rgb_annot, camera_annot):
-            if annotator is not None:
-                try:
-                    annotator.detach([rp])
-                except Exception as exc:  # noqa: BLE001
-                    logging.debug("Snapshot annotator detach cleanup failed: %s", exc)
-        try:
-            # Publish the annotator node removals before Hydra destroys the
-            # render product and drops queued Fabric USD notices.
-            update_app_without_physics(sim_app)
-        except Exception as exc:  # noqa: BLE001
-            logging.debug("Snapshot annotator cleanup update failed: %s", exc)
-        finally:
-            try:
-                rp.destroy()
-            except Exception as exc:  # noqa: BLE001
-                logging.debug("Snapshot render product cleanup failed: %s", exc)
 
 
 _dispatch_agent_workflow = _dispatch_cli.dispatch_agent_workflow

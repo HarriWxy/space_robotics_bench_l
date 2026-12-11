@@ -9,13 +9,15 @@ from random import Random
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from pxr import Usd, UsdGeom
+    from pxr import Usd, UsdGeom, UsdShade
 
 
 _BAND_ROCK_COUNT = 140
 _PLAIN_ROCK_COUNT = 35
 _FRAGMENT_WIDTH_M = (0.03, 0.21)
 _SLAB_WIDTH_M = (0.26, 0.48)
+_SCAN_SCALE = (0.48, 0.48, 0.48)
+_DUST_BIAS = (0.149, 0.145, 0.137)
 
 
 def _dataset_rock_sites(seed: int) -> tuple[list[tuple[float, float]], list[float]]:
@@ -135,6 +137,10 @@ def dataset_rocks(
                 stage.RemovePrim("/World/DatasetRocks")
                 raise
 
+        patches = surface_detail.get("measured_ground_patches", ())
+        if "measured_ground_patch" in surface_detail:
+            patches = (surface_detail["measured_ground_patch"],)
+        _color_dataset_rocks(group, patches)
         visible = 0
         for prim in group.GetPrim().GetChildren():
             x, y, _ = prim.GetAttribute("xformOp:translate").Get()
@@ -164,6 +170,69 @@ def dataset_rocks(
             group.MakeInvisible()
 
 
+def _rock_texture(variant: Usd.Prim) -> UsdShade.Shader:
+    from pxr import Usd, UsdShade
+
+    surface = next(
+        UsdShade.Shader(prim)
+        for prim in Usd.PrimRange.AllPrims(variant)
+        if prim.IsA(UsdShade.Shader)
+        and UsdShade.Shader(prim).GetIdAttr().Get() == "UsdPreviewSurface"
+    )
+    source, _, _ = surface.GetInput("diffuseColor").GetConnectedSource()
+    return UsdShade.Shader(source.GetPrim())
+
+
+def _color_dataset_rocks(group: UsdGeom.Xform, patches: Sequence[dict]) -> None:
+    """Apply the local regolith palette to both the mineral scan and its dust."""
+    from pxr import Gf, Sdf
+
+    stage = group.GetPrim().GetStage()
+    library = Sdf.Path("/DatasetRockVariants")
+    color_library = library.AppendChild("PatchColors")
+    colored = [p for p in patches if "artistic_color_linear_rgb" in p]
+    if not colored and not stage.GetPrimAtPath(color_library):
+        return
+    prepared = set()
+    for prim in group.GetPrim().GetChildren():
+        current = prim.GetMetadata("references").GetAppliedItems()[0].primPath
+        base = library.AppendChild(current.name)
+        target = base
+        x, y, _ = prim.GetAttribute("xformOp:translate").Get()
+        for i, patch in enumerate(colored):
+            (west, south), (east, north) = patch["world_bounds_xy_m"]
+            distance = min(x - west, east - x, y - south, north - y)
+            if distance <= 0:
+                continue
+            fade = min(1.0, distance / min(0.5, 0.12 * min(east - west, north - south)))
+            # Four non-neutral levels bound the number of USD instance prototypes.
+            level = round(4 * fade * fade * (3.0 - 2.0 * fade))
+            if level:
+                target = color_library.AppendChild(
+                    f"patch_{i}_level_{level}"
+                ).AppendChild(base.name)
+                if target not in prepared:
+                    variant = stage.GetPrimAtPath(target)
+                    if not variant:
+                        variant = stage.CreateClassPrim(target)
+                        variant.GetReferences().AddInternalReference(base)
+                    texture = _rock_texture(variant)
+                    palette = patch["artistic_color_linear_rgb"]
+                    for slot, original, gains, alpha in (
+                        ("scale", _SCAN_SCALE, palette["exposed"], 1.0),
+                        ("bias", _DUST_BIAS, palette["soil"], 0.0),
+                    ):
+                        rgb = [
+                            v * (1.0 + (g - 1.0) * level / 4)
+                            for v, g in zip(original, gains, strict=True)
+                        ]
+                        texture.GetInput(slot).Set(Gf.Vec4f(*rgb, alpha))
+                    prepared.add(target)
+            break
+        if target != current:
+            prim.GetReferences().SetReferences([Sdf.Reference(primPath=target)])
+
+
 def _author_rocks(
     stage: Usd.Stage,
     terrain_path: str,
@@ -176,7 +245,7 @@ def _author_rocks(
     widths: Sequence[float] | None = None,
 ) -> UsdGeom.Xform:
     """Instance the scanned meshes at raycast heights with partial burial."""
-    from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade
+    from pxr import Gf, Sdf, Usd, UsdGeom
 
     from srb.cli.commands.agent_snapshot_dataset import _terrain_height
     from srb.utils.path import SRB_ASSETS_DIR_SRB_OBJECT
@@ -193,20 +262,13 @@ def _author_rocks(
         variant = stage.CreateClassPrim(variant_path)
         if not variant.GetReferences().AddReference(str(asset)):
             raise RuntimeError(f"Could not load Apollo rock asset {asset}.")
-        surface = next(
-            UsdShade.Shader(prim)
-            for prim in Usd.PrimRange.AllPrims(variant)
-            if prim.IsA(UsdShade.Shader)
-            and UsdShade.Shader(prim).GetIdAttr().Get() == "UsdPreviewSurface"
-        )
-        source, _, _ = surface.GetInput("diffuseColor").GetConnectedSource()
-        texture = UsdShade.Shader(source.GetPrim())
+        texture = _rock_texture(variant)
         # Mix the linear scan color with gray dust and preserve its local variation.
         texture.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
-            Gf.Vec4f(0.48, 0.48, 0.48, 1.0)
+            Gf.Vec4f(*_SCAN_SCALE, 1.0)
         )
         texture.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(
-            Gf.Vec4f(0.149, 0.145, 0.137, 0.0)
+            Gf.Vec4f(*_DUST_BIAS, 0.0)
         )
         variants.append((variant_path, rock_bounds.ComputeAlignedRange()))
 

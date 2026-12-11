@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
+from itertools import combinations
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-if TYPE_CHECKING:
-    from pathlib import Path
+from srb.cli.commands.agent_snapshot_chips import DEFAULT_CHIPS_PER_M2
 
+if TYPE_CHECKING:
     from pxr import UsdGeom, UsdShade
 
     from srb._typing import AnyEnv
@@ -18,34 +22,57 @@ if TYPE_CHECKING:
 
 _RESOLUTION = 4096
 _SEED = 17
-_DETAIL_NORMAL_STRENGTH = 0.30  # Set to zero for a same-material A/B render.
+_DETAIL_NORMAL_STRENGTH = 0.65
+_DETAIL_GRAIN_CONTRAST = 0.12  # RMS variation in linear diffuse reflectance.
 _DETAIL_TILE_SIZE_M = 1.5
 _DETAIL_TILE_PX = 1024
 _SMALL_IMPACTS_PER_M2 = 0.43
+_GROUND_GRID_SPACING_M = 0.125
+_GROUND_EDGE_FADE_M = 2.0
+_SOIL_HOLLOWS_PER_M2 = 0.12
 _PATCH_MIN = (-24.0, -32.0)
 _PATCH_MAX = (24.0, 16.0)
 _REFERENCE_PATCH_MIN = (-48.0, -80.0)
 _REFERENCE_PATCH_MAX = (48.0, 16.0)
 
 
-def apply_lunar_surface_detail(
-    env: AnyEnv,
-    output: Path,
-    *,
-    reference_style: bool = False,
-    calibration: SnapshotCalibration | None = None,
-    measured_patch: MeasuredGroundPatch | None = None,
-) -> dict:
-    """Add near-field regolith detail to the live terrain material."""
-    import cv2
-    import omni.usd
-    from pxr import Sdf, Usd, UsdGeom, UsdLux, UsdShade, Vt
+def _patch_sequence(
+    patches: MeasuredGroundPatch | Sequence[MeasuredGroundPatch] | None,
+) -> Sequence[MeasuredGroundPatch]:
+    if patches is None:
+        return ()
+    return patches if isinstance(patches, Sequence) else (patches,)
 
-    stage = omni.usd.get_context().get_stage()
-    scenery = Sdf.Path(env.unwrapped.cfg.scene.scenery.prim_path)
-    mesh = UsdGeom.Mesh.Get(stage, scenery.AppendChild("geom"))
-    if not mesh:
-        raise ValueError(f"Expected an Apollo 17 terrain mesh under {scenery}.")
+
+def validate_patch_footprints(patches: Sequence[MeasuredGroundPatch]) -> None:
+    """Require distinct sample interiors in world XY; shared edges are allowed."""
+    for i, j in combinations(range(len(patches)), 2):
+        first, second = patches[i].bounds, patches[j].bounds
+        overlap = np.minimum(first[1], second[1]) - np.maximum(first[0], second[0])
+        if np.all(overlap > 1e-9):
+            raise ValueError(
+                f"Measured ground patches {i + 1} and {j + 1} overlap in world XY. "
+                "Select distinct center_xy_m coordinates for these samples."
+            )
+
+
+@dataclass
+class PreparedLunarGround:
+    """Near-atlas pixels and map coordinates captured from the original baked DEM."""
+
+    bounds: tuple[tuple[float, float], tuple[float, float]]
+    uv: tuple[np.ndarray, np.ndarray]
+    images: tuple[np.ndarray, ...]
+    source_albedo: np.ndarray
+    source_paths: dict[str, Path]
+    relief: dict
+    patches: tuple[dict, ...]
+
+
+def _terrain_shaders(mesh: UsdGeom.Mesh):
+    from pxr import UsdShade
+
+    stage = mesh.GetPrim().GetStage()
     material, _ = UsdShade.MaterialBindingAPI(mesh.GetPrim()).ComputeBoundMaterial()
     if not material:
         raise ValueError(f"The lunar mesh at {mesh.GetPath()} has no material.")
@@ -60,28 +87,69 @@ def apply_lunar_surface_detail(
             f"Expected baked regolith texture shaders under {material_path}."
         )
 
+    return material, albedo, normal, roughness, occlusion
+
+
+def prepare_lunar_ground_relief(
+    mesh: UsdGeom.Mesh,
+    *,
+    calibration: SnapshotCalibration,
+    measured_patch: MeasuredGroundPatch | Sequence[MeasuredGroundPatch] | None = None,
+    ground_relief_strength: float = 1.0,
+) -> PreparedLunarGround:
+    """Bake the atlas and author terrain geometry in the current pre-physics edit target."""
+    if calibration is None:
+        raise ValueError(
+            "Geometric lunar relief requires a calibrated reference surface."
+        )
+    return _prepare_ground(
+        mesh, True, calibration, _patch_sequence(measured_patch), ground_relief_strength
+    )
+
+
+def _prepare_ground(
+    mesh: UsdGeom.Mesh,
+    reference_style: bool,
+    calibration: SnapshotCalibration | None,
+    patches: Sequence[MeasuredGroundPatch],
+    ground_relief_strength: float,
+) -> PreparedLunarGround:
+    import cv2
+
+    _, albedo, normal, roughness, occlusion = _terrain_shaders(mesh)
     close_up = reference_style and calibration is not None
-    if measured_patch is not None and not close_up:
+    if not np.isfinite(ground_relief_strength) or not 0 <= ground_relief_strength <= 1:
+        raise ValueError("Ground relief strength must be between 0 and 1.")
+    if patches and not close_up:
         raise ValueError(
             "Measured ground patches require a calibrated reference surface."
         )
     patch_min, patch_max = _PATCH_MIN, _PATCH_MAX
     if reference_style and (
-        calibration is None or not _fixed_camera_fits_patch(env, calibration)
+        calibration is None or not _fixed_camera_fits_patch(mesh, calibration)
     ):
         patch_min, patch_max = _REFERENCE_PATCH_MIN, _REFERENCE_PATCH_MAX
-    patch_width_m = patch_max[0] - patch_min[0]
     uv_min, uv_max = _patch_uv_bounds(mesh, patch_min, patch_max)
-    source_maps = []
-    for shader in (albedo, normal):
-        asset = shader.GetInput("file").Get()
+    # Capture the original asset paths before replacing the near-field maps.
+    sources = {"distant_diffuse_texture": albedo, "distant_normal_texture": normal}
+    if close_up:
+        sources.update(
+            distant_roughness_texture=roughness, distant_ao_texture=occlusion
+        )
+    source_paths = {}
+    for name, source in sources.items():
+        asset = source.GetInput("file").Get()
         if asset is None or not asset.resolvedPath:
             raise ValueError(
-                f"Cannot resolve the terrain texture at {shader.GetPath()}."
+                f"Cannot resolve the terrain texture at {source.GetPath()}."
             )
-        image = cv2.imread(asset.resolvedPath, cv2.IMREAD_COLOR)
+        source_paths[name] = Path(asset.resolvedPath)
+    source_maps = []
+    for name in ("distant_diffuse_texture", "distant_normal_texture"):
+        path = source_paths[name]
+        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
         if image is None:
-            raise ValueError(f"Cannot read the terrain texture {asset.resolvedPath}.")
+            raise ValueError(f"Cannot read the terrain texture {path}.")
         source_maps.append(image)
 
     detail_maps = _make_detail_maps(
@@ -92,8 +160,74 @@ def apply_lunar_surface_detail(
         patch_max_xy=patch_max,
         reference_style=reference_style,
         close_up=close_up,
-        measured_patch=measured_patch,
+        measured_patch=patches,
+        ground_relief_strength=ground_relief_strength if close_up else 0.0,
     )
+    relief_info = {"strength": ground_relief_strength}
+    if close_up and ground_relief_strength > 0:
+        from srb.cli.commands.agent_snapshot_ground_mesh import displace_ground_mesh
+
+        detail_maps, height_grid = detail_maps[:-1], detail_maps[-1]
+        relief_info.update(
+            displace_ground_mesh(mesh, height_grid, (patch_min, patch_max)),
+            grid_shape=list(height_grid.shape),
+            edge_fade_m=_GROUND_EDGE_FADE_M,
+            synthetic_hollows_per_m2=_SOIL_HOLLOWS_PER_M2,
+        )
+    return PreparedLunarGround(
+        (patch_min, patch_max),
+        (uv_min, uv_max),
+        detail_maps,
+        source_maps[0],
+        source_paths,
+        relief_info,
+        tuple(
+            patch.metadata(visual_only=not ground_relief_strength) for patch in patches
+        ),
+    )
+
+
+def apply_lunar_surface_detail(
+    env: AnyEnv,
+    output: Path,
+    *,
+    reference_style: bool = False,
+    calibration: SnapshotCalibration | None = None,
+    measured_patch: MeasuredGroundPatch | Sequence[MeasuredGroundPatch] | None = None,
+    ground_chip_density: float = DEFAULT_CHIPS_PER_M2,
+    ground_grain_strength: float = 1.0,
+    ground_relief_strength: float | None = None,
+    prepared_relief: PreparedLunarGround | None = None,
+) -> dict:
+    """Add near-field regolith detail to the live terrain material."""
+    import cv2
+    import omni.usd
+    from pxr import Sdf, Usd, UsdGeom, UsdLux, UsdShade, Vt
+
+    stage = omni.usd.get_context().get_stage()
+    scenery = Sdf.Path(env.unwrapped.cfg.scene.scenery.prim_path)
+    mesh = UsdGeom.Mesh.Get(stage, scenery.AppendChild("geom"))
+    if not mesh:
+        raise ValueError(f"Expected an Apollo 17 terrain mesh under {scenery}.")
+    close_up = reference_style and calibration is not None
+    if prepared_relief is None:
+        if close_up and ground_relief_strength:
+            raise ValueError("Prepare geometric lunar relief before starting physics.")
+        prepared_relief = _prepare_ground(
+            mesh, reference_style, calibration, _patch_sequence(measured_patch), 0.0
+        )
+    elif not close_up or (
+        ground_relief_strength is not None
+        and prepared_relief.relief["strength"] != ground_relief_strength
+    ):
+        raise ValueError(
+            "The prepared terrain requires matching calibrated reference settings."
+        )
+    material, albedo, normal, roughness, occlusion = _terrain_shaders(mesh)
+    material_path = material.GetPath()
+    patch_min, patch_max = prepared_relief.bounds
+    uv_min, uv_max = prepared_relief.uv
+    patch_width_m = patch_max[0] - patch_min[0]
     folder = output / "surface_detail"
     folder.mkdir(parents=True, exist_ok=True)
     albedo_path = folder / "albedo.png"
@@ -101,7 +235,7 @@ def apply_lunar_surface_detail(
     map_targets = [(albedo, albedo_path), (normal, normal_path)]
     if close_up:
         map_targets.append((roughness, folder / "roughness.png"))
-    for (_, path), image in zip(map_targets, detail_maps, strict=True):
+    for (_, path), image in zip(map_targets, prepared_relief.images, strict=True):
         if not cv2.imwrite(str(path), image, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
             raise OSError(f"Cannot write the terrain detail texture {path}.")
 
@@ -141,11 +275,33 @@ def apply_lunar_surface_detail(
                 shader.CreateInput(axis, Sdf.ValueTypeNames.Token).Set("clamp")
 
         if close_up:
-            _bind_detail_normal(material, folder, uv_min, uv_max, patch_width_m)
+            original_gray = cv2.cvtColor(
+                prepared_relief.source_albedo, cv2.COLOR_BGR2GRAY
+            )
+            h, w = original_gray.shape
+            # Use the same local neutral reference as the high-resolution atlas.
+            x0, y0 = np.floor((uv_min[0] * w, (1 - uv_max[1]) * h)).astype(int)
+            x1, y1 = np.ceil((uv_max[0] * w, (1 - uv_min[1]) * h)).astype(int)
+            gray_center = (
+                np.median(original_gray[max(0, y0) : y1, max(0, x0) : x1]) / 255.0
+            )
+            _bind_detail_normal(
+                material,
+                folder,
+                uv_min,
+                uv_max,
+                patch_width_m,
+                ground_grain_strength,
+                prepared_relief.source_paths,
+                float(gray_center),
+            )
+            from srb.cli.commands.agent_snapshot_chips import add_ground_chips
+
+            chips = add_ground_chips(mesh, (patch_min, patch_max), ground_chip_density)
 
     metadata = {
         "synthetic_surface_detail": True,
-        "source_albedo_size_px": list(source_maps[0].shape[1::-1]),
+        "source_albedo_size_px": list(prepared_relief.source_albedo.shape[1::-1]),
         "texture_size_px": [_RESOLUTION, _RESOLUTION],
         "patch_bounds_xy_m": [list(patch_min), list(patch_max)],
         "texel_size_m": patch_width_m / _RESOLUTION,
@@ -155,19 +311,29 @@ def apply_lunar_surface_detail(
     }
     if reference_style:
         metadata["style"] = "reference"
-        metadata["style_version"] = 5 if close_up else 2
+        metadata["style_version"] = 7 if close_up else 2
     if close_up:
+        metadata["ground_relief"] = prepared_relief.relief
+        if prepared_relief.relief["strength"] > 0:
+            metadata["style_version"] = 9
+        metadata["embedded_chips"] = chips
         metadata["roughness"] = (
             (folder / "roughness.png").relative_to(output).as_posix()
         )
-        if measured_patch is not None:
-            metadata["measured_ground_patch"] = measured_patch.metadata()
+        if len(prepared_relief.patches) == 1:
+            metadata["measured_ground_patch"] = prepared_relief.patches[0]
+        elif prepared_relief.patches:
+            metadata["measured_ground_patches"] = list(prepared_relief.patches)
         metadata["detail_normal"] = {
-            "shader": "OmniPBR",
+            "shader": "LunarRegolith (OmniPBRBase)",
             "filename_next_to_normal": "detail_normal.png",
+            "grain_filename_next_to_normal": "detail_grain.png",
+            "source": "synthetic metric grain, shared fine normal and reflectance",
+            "sampling": "hex tiling with shared terrain-UV rotations, offsets and unit scale",
+            "linear_grain_contrast": _DETAIL_GRAIN_CONTRAST * ground_grain_strength,
             "tile_size_m": _DETAIL_TILE_SIZE_M,
             "size_px": _DETAIL_TILE_PX,
-            "strength": _DETAIL_NORMAL_STRENGTH,
+            "strength": _DETAIL_NORMAL_STRENGTH * ground_grain_strength,
             "seed": _SEED + 1,
         }
         metadata["sun_color_temperature_enabled"] = False
@@ -177,8 +343,8 @@ def apply_lunar_surface_detail(
     return metadata
 
 
-def _make_detail_normal() -> np.ndarray:
-    """Generate a seamless tangent-space tile. Return OpenCV BGR, OpenGL +Y."""
+def _make_grain_maps() -> tuple[np.ndarray, np.ndarray]:
+    """Generate seamless, aligned tangent normals and linear reflectance variation."""
     from scipy.ndimage import gaussian_filter
 
     rng = np.random.default_rng(_SEED + 1)
@@ -186,17 +352,32 @@ def _make_detail_normal() -> np.ndarray:
     shape = (_DETAIL_TILE_PX, _DETAIL_TILE_PX)
     height = np.zeros(shape, dtype=np.float32)
     # Horizontal Gaussian radius and vertical RMS, both in metres.
-    for radius, rms_height in ((0.011, 0.0010), (0.0035, 0.00025)):
+    for radius, rms_height in ((0.011, 0.0010), (0.0035, 0.00030)):
         noise = rng.standard_normal(shape, dtype=np.float32)
         band = gaussian_filter(noise, sigma=radius / spacing, mode="wrap")
-        height += (band - band.mean()) * (rms_height / band.std())
+        band -= band.mean()
+        band /= band.std()
+        height += rms_height * band
+
+    # Small exposed grains rise from the finer bed. Give them their own tone
+    # independently of sun direction; all directional shading comes from normals.
+    exposed = np.clip(band - 0.75, 0.0, 2.5)
+    height += 0.0012 * exposed
+    mineral = gaussian_filter(
+        rng.standard_normal(shape, dtype=np.float32), 0.9, mode="wrap"
+    )
+    grain = 0.8 * mineral / mineral.std() + 0.6 * exposed / exposed.std()
+    grain -= grain.mean()
+    grain /= grain.std()
+    grain_map = np.rint(128.0 + 42.0 * grain).clip(0, 255).astype(np.uint8)
 
     # PNG rows increase south, whereas tangent +Y points north.
     dx = (np.roll(height, -1, axis=1) - np.roll(height, 1, axis=1)) / (2 * spacing)
     dr = (np.roll(height, -1, axis=0) - np.roll(height, 1, axis=0)) / (2 * spacing)
     bgr = np.stack((np.ones_like(height), dr, -dx), axis=-1)
     bgr /= np.linalg.norm(bgr, axis=-1, keepdims=True)
-    return np.rint((bgr + 1) * 127.5).clip(0, 255).astype(np.uint8)
+    normal_map = np.rint((bgr + 1) * 127.5).clip(0, 255).astype(np.uint8)
+    return normal_map, grain_map
 
 
 def _bind_detail_normal(
@@ -205,6 +386,9 @@ def _bind_detail_normal(
     uv_min: np.ndarray,
     uv_max: np.ndarray,
     patch_width_m: float,
+    grain_strength: float,
+    distant_maps: dict[str, Path],
+    gray_center: float,
 ) -> None:
     """Add an RTX MDL output alongside the existing USD Preview Surface."""
     import cv2
@@ -218,8 +402,9 @@ def _bind_detail_normal(
     shader = UsdShade.Shader.Define(
         stage, material.GetPath().AppendChild("RegolithMDL")
     )
-    shader.SetSourceAsset(Sdf.AssetPath("OmniPBR.mdl"), "mdl")
-    shader.SetSourceAssetSubIdentifier("OmniPBR", "mdl")
+    mdl = Path(__file__).with_name("LunarRegolith.mdl").resolve()
+    shader.SetSourceAsset(Sdf.AssetPath(str(mdl)), "mdl")
+    shader.SetSourceAssetSubIdentifier("LunarRegolith", "mdl")
     types = Sdf.ValueTypeNames
 
     def texture(name: str, path: Path, color_space: str = "raw") -> None:
@@ -228,31 +413,44 @@ def _bind_detail_normal(
         slot.GetAttr().SetColorSpace(color_space)
 
     detail_path = folder / "detail_normal.png"
-    write_map(detail_path, _make_detail_normal())
+    grain_path = folder / "detail_grain.png"
+    normal_map, grain_map = _make_grain_maps()
+    write_map(detail_path, normal_map)
+    write_map(grain_path, grain_map)
     texture("diffuse_texture", folder / "albedo.png", "sRGB")
     texture("normalmap_texture", folder / "normal.png")
     texture("detail_normalmap_texture", detail_path)
-    shader.CreateInput("project_uvw", types.Bool).Set(False)
-    shader.CreateInput("uv_space_index", types.Int).Set(0)
-    shader.CreateInput("texture_scale", types.Float2).Set(Gf.Vec2f(1))
+    texture("grain_texture", grain_path)
     repeat = patch_width_m / _DETAIL_TILE_SIZE_M
     shader.CreateInput("detail_texture_scale", types.Float2).Set(Gf.Vec2f(repeat))
-    shader.CreateInput("flip_tangent_v", types.Bool).Set(False)
-    shader.CreateInput("bump_factor", types.Float).Set(1.0)
-    shader.CreateInput("detail_bump_factor", types.Float).Set(_DETAIL_NORMAL_STRENGTH)
-    shader.CreateInput("metallic_constant", types.Float).Set(0.0)
+    shader.CreateInput("detail_bump_factor", types.Float).Set(
+        _DETAIL_NORMAL_STRENGTH * grain_strength
+    )
+    shader.CreateInput("grain_contrast", types.Float).Set(
+        _DETAIL_GRAIN_CONTRAST * grain_strength
+    )
 
     texture("reflectionroughness_texture", folder / "roughness.png")
-    shader.CreateInput("reflection_roughness_texture_influence", types.Float).Set(1.0)
+
+    # All four original channels use the native full-terrain UVs. The shader
+    # reads the diffuse PNG as code values and recenters it into the near
+    # atlas's neutral lunar-soil palette before converting to linear light.
+    for key, path in distant_maps.items():
+        texture(key, path)
+    shader.CreateInput("distant_uv_scale", types.Float2).Set(
+        Gf.Vec2f(*(uv_max - uv_min).tolist())
+    )
+    shader.CreateInput("distant_uv_offset", types.Float2).Set(
+        Gf.Vec2f(*uv_min.tolist())
+    )
+    shader.CreateInput("atlas_edge_uv", types.Float).Set(2.0 / patch_width_m)
+    shader.CreateInput("distant_gray_center", types.Float).Set(gray_center)
 
     # MDL uses the near-field UVs for every channel, including the original AO.
-    source = UsdShade.Shader.Get(stage, material.GetPath().AppendChild("AO"))
-    asset = source.GetInput("file").Get()
-    if asset is None or not asset.resolvedPath:
-        raise ValueError(f"Cannot resolve {source.GetPath()} texture.")
-    image = cv2.imread(asset.resolvedPath, cv2.IMREAD_GRAYSCALE)
+    ao_path = distant_maps["distant_ao_texture"]
+    image = cv2.imread(str(ao_path), cv2.IMREAD_GRAYSCALE)
     if image is None:
-        raise ValueError(f"Cannot read {asset.resolvedPath}.")
+        raise ValueError(f"Cannot read {ao_path}.")
     crop = (
         image[:1, :1]
         if image.max() == image.min()
@@ -261,22 +459,29 @@ def _bind_detail_normal(
     path = folder / "mdl_ao.png"
     write_map(path, crop)
     texture("ao_texture", path)
-    shader.CreateInput("ao_to_diffuse", types.Float).Set(1.0)
 
     output = shader.CreateOutput("out", types.Token)
     material.CreateSurfaceOutput("mdl").ConnectToSource(output)
 
 
-def _fixed_camera_fits_patch(env: AnyEnv, calibration: SnapshotCalibration) -> bool:
-    """Check the calibrated field of view against the smaller detail patch."""
+def _fixed_camera_fits_patch(
+    mesh: UsdGeom.Mesh, calibration: SnapshotCalibration
+) -> bool:
+    """Select the near atlas from the DEM before PhysX creates the collider."""
     import cv2
-    from omni.physx import get_physx_scene_query_interface
 
-    from srb.cli.commands.agent_snapshot_dataset import _configure_fixed_camera
+    from srb.cli.commands.agent_snapshot_dataset import (
+        _CAMERA_HEIGHT_M,
+        _CAMERA_LOOK_Y_M,
+    )
+    from srb.cli.commands.agent_snapshot_ground_mesh import terrain_ray_distances
 
-    terrain_path = _configure_fixed_camera(env)
-    viewer = env.unwrapped.cfg.viewer
-    forward = np.subtract(viewer.lookat, viewer.eye)
+    origin = np.array([0.0, 0.0, 100.0])
+    vertical = terrain_ray_distances(mesh, origin, np.array([[0.0, 0.0, -1.0]]))[0]
+    if not np.isfinite(vertical):
+        return False
+    eye = np.array([0.0, 0.0, origin[2] - vertical + _CAMERA_HEIGHT_M])
+    forward = np.array([0.0, _CAMERA_LOOK_Y_M, -_CAMERA_HEIGHT_M])
     forward /= np.linalg.norm(forward)
     right = np.cross(forward, (0.0, 0.0, 1.0))
     right /= np.linalg.norm(right)
@@ -301,27 +506,13 @@ def _fixed_camera_fits_patch(env: AnyEnv, calibration: SnapshotCalibration) -> b
     # between samples. Ignore robot hits when finding the nearest terrain surface.
     inner_min = np.add(_PATCH_MIN, 2.0)
     inner_max = np.subtract(_PATCH_MAX, 2.0)
-    hits = []
-
-    def collect_terrain(hit) -> bool:
-        if hit.collision == terrain_path or hit.collision.startswith(
-            terrain_path + "/"
-        ):
-            hits.append((hit.distance, (hit.position[0], hit.position[1])))
-        return True
-
-    query = get_physx_scene_query_interface()
-    for x, y in rays:
-        direction = forward + x * right + y * down
-        direction /= np.linalg.norm(direction)
-        hits.clear()
-        query.raycast_all(viewer.eye, direction.tolist(), 200.0, collect_terrain)
-        if not hits:
-            return False
-        xy = np.asarray(min(hits, key=lambda hit: hit[0])[1])
-        if np.any(xy < inner_min) or np.any(xy > inner_max):
-            return False
-    return True
+    directions = forward + rays[:, :1] * right + rays[:, 1:] * down
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    distances = terrain_ray_distances(mesh, eye, directions)
+    if not np.isfinite(distances).all():
+        return False
+    xy = eye[:2] + distances[:, None] * directions[:, :2]
+    return bool(((xy >= inner_min) & (xy <= inner_max)).all())
 
 
 def _patch_uv_bounds(
@@ -390,10 +581,13 @@ def _make_detail_maps(
     patch_max_xy: tuple[float, float],
     reference_style: bool,
     close_up: bool = False,
-    measured_patch: MeasuredGroundPatch | None = None,
+    measured_patch: MeasuredGroundPatch | Sequence[MeasuredGroundPatch] | None = None,
+    ground_relief_strength: float = 0.0,
 ) -> tuple[np.ndarray, ...]:
     import cv2
 
+    patches = _patch_sequence(measured_patch)
+    validate_patch_footprints(patches)
     rng = np.random.default_rng(_SEED)
     patch_width_m = patch_max_xy[0] - patch_min_xy[0]
 
@@ -528,20 +722,26 @@ def _make_detail_maps(
         coarse_gray -= np.median(coarse_gray[::8, ::8])
         base = 128.0 if close_up else 111.0
         brightness = (base + np.clip(0.45 * coarse_gray, -10, 10)) * color
-        if measured_patch is not None:
-            measured_patch.blend(
+        tints = []
+        for patch in patches:
+            tint = patch.blend(
                 (dh_drow, dh_dx),
                 brightness,
                 roughness,
                 west=patch_min_xy[0],
                 north=patch_max_xy[1],
                 spacing=texel_size_m,
+                relief=relief if ground_relief_strength > 0 else None,
             )
+            if tint is not None:
+                tints.append(tint)
         gains = (1.0, 1.0, 1.0) if close_up else (0.975, 0.995, 1.01)
         for channel, gain in enumerate(gains):  # BGR
             detailed_albedo[..., channel] = np.clip(
                 brightness * gain + 0.5, 0, 255
             ).astype(np.uint8)
+        for tint in tints:
+            tint.apply(detailed_albedo)
     else:
         for channel in range(3):
             detailed_albedo[..., channel] = np.clip(
@@ -549,6 +749,14 @@ def _make_detail_maps(
             ).astype(np.uint8)
 
     # OpenCV decodes BGR. Keep this channel order when adding relief normals.
+    height_grid = None
+    if close_up and ground_relief_strength > 0:
+        height_grid = _split_ground_relief(
+            relief, (dh_drow, dh_dx), texel_size_m, ground_relief_strength
+        )
+        _add_soil_hollows(
+            height_grid, patch_min_xy, patch_max_xy, patches, ground_relief_strength
+        )
     detailed_normal = _crop_texture(normal, uv_min, uv_max)
     nx = detailed_normal[..., 2].astype(np.float32) / 127.5 - 1.0 - dh_dx
     ny = detailed_normal[..., 1].astype(np.float32) / 127.5 - 1.0 + dh_drow
@@ -559,8 +767,81 @@ def _make_detail_maps(
             (component / length + 1.0) * 127.5 + 0.5, 0, 255
         ).astype(np.uint8)
     if roughness is not None:
+        if height_grid is not None:
+            return detailed_albedo, detailed_normal, roughness, height_grid
         return detailed_albedo, detailed_normal, roughness
     return detailed_albedo, detailed_normal
+
+
+def _split_ground_relief(
+    relief: np.ndarray,
+    slopes: tuple[np.ndarray, np.ndarray],
+    texel_size_m: float,
+    strength: float,
+) -> np.ndarray:
+    """Move resolvable wavelengths from the tangent normals to a north-up vertex grid."""
+    import cv2
+
+    n = relief.shape[0]
+    width_m = n * texel_size_m
+    cells = max(2, round(width_m / _GROUND_GRID_SPACING_M))
+    spacing = width_m / cells
+    # Area samples represent cell centres. Four adjacent cells meet at each
+    # vertex; the extra row and column put edge vertices exactly on the bounds.
+    means = cv2.resize(relief, (cells, cells), interpolation=cv2.INTER_AREA)
+    means = np.pad(means, 1, mode="edge")
+    grid = 0.25 * (means[:-1, :-1] + means[1:, :-1] + means[:-1, 1:] + means[1:, 1:])
+    boundary = np.arange(cells + 1, dtype=np.float32)
+    boundary = np.minimum(boundary, cells - boundary) * spacing
+    fade = np.minimum(boundary / _GROUND_EDGE_FADE_M, 1.0)
+    fade *= fade * (3.0 - 2.0 * fade)
+    grid *= strength * fade[:, None] * fade[None, :]
+
+    # Interpolate vertex slopes to atlas texel centres. North increases opposite
+    # the row coordinate in both maps, so the row sign cancels in the subtraction.
+    scale = cells / n
+    transform = np.float32([[scale, 0, 0.5 * scale], [0, scale, 0.5 * scale]])
+    for target, geometry_slope in zip(slopes, np.gradient(grid, spacing), strict=True):
+        target -= cv2.warpAffine(
+            geometry_slope,
+            transform,
+            (n, n),
+            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+    return grid
+
+
+def _add_soil_hollows(
+    heights: np.ndarray,
+    low: tuple[float, float],
+    high: tuple[float, float],
+    patches: Sequence[MeasuredGroundPatch],
+    strength: float,
+) -> None:
+    """Add irregular bowls and broken rims directly to the unmeasured soil geometry."""
+    rng = np.random.default_rng(_SEED + 4)
+    width = high[0] - low[0]
+    spacing = width / (heights.shape[1] - 1)
+    count = round(_SOIL_HOLLOWS_PER_M2 * width * (high[1] - low[1]))
+    radii = 0.36 / (1.0 - rng.random(count) * (1.0 - 0.36 / 1.55))
+    hollows = np.zeros_like(heights)
+    _stamp_craters(hollows, None, None, rng, spacing, radii, depth_range=(0.14, 0.27))
+
+    x = np.linspace(low[0], high[0], heights.shape[1], dtype=np.float32)[None, :]
+    y = np.linspace(high[1], low[1], heights.shape[0], dtype=np.float32)[:, None]
+    # Keep measured profiles intact. The added relief reaches full amplitude
+    # half a metre outside each sample and tapers off at the outer atlas edge.
+    edge = np.minimum(
+        np.minimum(x - low[0], high[0] - x), np.minimum(y - low[1], high[1] - y)
+    )
+    weight = np.clip(edge / _GROUND_EDGE_FADE_M, 0.0, 1.0)
+    for patch in patches:
+        (west, south), (east, north) = patch.bounds
+        dx = np.maximum(np.maximum(west - x, x - east), 0.0)
+        dy = np.maximum(np.maximum(south - y, y - north), 0.0)
+        np.minimum(weight, np.hypot(dx, dy) / 0.5, out=weight)
+    heights += strength * hollows * weight * weight * (3.0 - 2.0 * weight)
 
 
 def _smooth_ground(
@@ -610,13 +891,14 @@ def _add_crater_relief(
 
 def _stamp_craters(
     relief: np.ndarray,
-    color: np.ndarray,
-    gravel: np.ndarray,
+    color: np.ndarray | None,
+    gravel: np.ndarray | None,
     rng: np.random.Generator,
     texel_size_m: float,
     radii_m: np.ndarray,
     *,
     degraded: bool = False,
+    depth_range: tuple[float, float] = (0.055, 0.14),
 ) -> None:
     for radius_m in radii_m:
         radius_px = radius_m / texel_size_m
@@ -637,7 +919,7 @@ def _stamp_craters(
         )
         ejecta = exposed * np.exp(-np.square((distance - 1.08) / 0.24))
         region = np.s_[row - border : row + border + 1, col - border : col + border + 1]
-        depth = rng.uniform(0.055, 0.14)
+        depth = rng.uniform(*depth_range)
         if degraded:
             # An infilled floor and an incomplete lip leave a shallow hollow.
             # Relief casts the directional shading; ejecta has a subtle,
@@ -647,5 +929,7 @@ def _stamp_craters(
             depth *= freshness
             ejecta *= freshness
         relief[region] += radius_m * depth * (0.42 * rim * exposed - bowl)
-        color[region] += 0.11 * ejecta
-        np.maximum(gravel[region], ejecta, out=gravel[region])
+        if color is not None:
+            color[region] += 0.11 * ejecta
+        if gravel is not None:
+            np.maximum(gravel[region], ejecta, out=gravel[region])

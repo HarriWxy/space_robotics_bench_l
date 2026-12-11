@@ -1,0 +1,67 @@
+mdl 1.7;
+
+import ::math::*;
+import ::tex::*;
+import ::OmniPBRBase::HemiOctahedronToUnitVector;
+
+export struct ground_sample {
+    color albedo;
+    float3 tangent_normal;
+    float roughness;
+    float ao;
+};
+
+float3 sample_normal(uniform texture_2d image, float2 uv)
+{
+    float3 value = tex::lookup_float3(image, uv, tex::wrap_clamp, tex::wrap_clamp);
+    // RTX may pack normals in its hemi-octahedral representation.
+    if (value.x > 1.5)
+        return ::OmniPBRBase::HemiOctahedronToUnitVector((float2(value.x, value.y) - float2(2.5, 0.5)) * 2.0);
+    return math::normalize(2.0 * value - float3(1.0));
+}
+
+export ground_sample sample_ground(
+    float2 uv,
+    uniform texture_2d diffuse_texture,
+    uniform texture_2d normalmap_texture,
+    uniform texture_2d reflectionroughness_texture,
+    uniform texture_2d ao_texture,
+    uniform texture_2d distant_diffuse_texture,
+    uniform texture_2d distant_normal_texture,
+    uniform texture_2d distant_roughness_texture,
+    uniform texture_2d distant_ao_texture,
+    uniform float2 distant_uv_scale,
+    uniform float2 distant_uv_offset,
+    uniform float atlas_edge_uv,
+    uniform float distant_gray_center)
+{
+    float2 edge = math::min(uv, float2(1.0) - uv);
+    float local = math::smoothstep(0.0, atlas_edge_uv, math::min(edge.x, edge.y));
+    ground_sample near_ground;
+    if (local > 0.0) {
+        near_ground = ground_sample(
+            tex::lookup_color(diffuse_texture, uv, tex::wrap_clamp, tex::wrap_clamp),
+            sample_normal(normalmap_texture, uv),
+            tex::lookup_float(reflectionroughness_texture, uv, tex::wrap_clamp, tex::wrap_clamp),
+            tex::lookup_float(ao_texture, uv, tex::wrap_clamp, tex::wrap_clamp));
+        if (local >= 1.0)
+            return near_ground;
+    }
+    float2 source_uv = uv * distant_uv_scale + distant_uv_offset;
+    float3 source_rgb = tex::lookup_float3(distant_diffuse_texture, source_uv, tex::wrap_clamp, tex::wrap_clamp);
+    // Match the near atlas's neutral base and its bounded sRGB-code variation.
+    float gray = math::dot(source_rgb, float3(0.299, 0.587, 0.114));
+    float code = 128.0 / 255.0 + math::clamp(0.45 * (gray - distant_gray_center), -10.0 / 255.0, 10.0 / 255.0);
+    color tone = color(math::pow((code + 0.055) / 1.055, 2.4));
+    ground_sample far_ground = ground_sample(
+        tone, sample_normal(distant_normal_texture, source_uv),
+        tex::lookup_float(distant_roughness_texture, source_uv, tex::wrap_clamp, tex::wrap_clamp),
+        tex::lookup_float(distant_ao_texture, source_uv, tex::wrap_clamp, tex::wrap_clamp));
+    if (local <= 0.0)
+        return far_ground;
+    return ground_sample(
+        math::lerp(far_ground.albedo, near_ground.albedo, local),
+        math::normalize(math::lerp(far_ground.tangent_normal, near_ground.tangent_normal, local)),
+        math::lerp(far_ground.roughness, near_ground.roughness, local),
+        math::lerp(far_ground.ao, near_ground.ao, local));
+}

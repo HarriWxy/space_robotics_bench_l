@@ -1,13 +1,28 @@
-"""Collect calibrated fixed-camera images of ShousuoDog on the Apollo 17 terrain."""
+"""Collect calibrated fixed-camera images of the selected dog on the Apollo 17 terrain."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from itertools import product
-from math import atan2, ceil, copysign, cos, degrees, hypot, sin, tau
+from math import (
+    atan,
+    atan2,
+    ceil,
+    copysign,
+    cos,
+    degrees,
+    hypot,
+    radians,
+    sin,
+    tan,
+    tau,
+)
 from random import Random
 from typing import TYPE_CHECKING
+
+from srb.cli.commands.agent_snapshot_render import DOG_HORIZONTAL_FOV_DEG
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -118,14 +133,27 @@ def _capture_fixed_dataset(
     render_scale: int,
     surface_detail: dict | None,
     rock_clearings: Sequence[tuple[float, float, float]],
+    apollo_dog_view: bool,
+    dog_camera_pitch_deg: float,
+    dog_camera_hfov_deg: float,
     sequence_metadata: dict | None = None,
+    frame_range: tuple[int, int] | None = None,
 ) -> None:
     from srb.cli.commands.agent_runtime import _capture_snapshot
     from srb.cli.commands.agent_snapshot_rocks import dataset_rocks
 
-    with dataset_rocks(
-        env.unwrapped.cfg.scene.scenery.prim_path, surface_detail, rock_clearings
-    ) as capture_surface:
+    terrain_path = env.unwrapped.cfg.scene.scenery.prim_path
+    viewer = env.unwrapped.cfg.viewer
+    with ExitStack() as scene_assets:
+        capture_surface = scene_assets.enter_context(
+            dataset_rocks(terrain_path, surface_detail, rock_clearings)
+        )
+        if apollo_dog_view:
+            from srb.cli.commands.agent_snapshot_apollo import apollo_camera_station
+
+            lander = scene_assets.enter_context(
+                apollo_camera_station(terrain_path, viewer.eye, viewer.lookat)
+            )
         _capture_snapshot(
             env,
             sim_app,
@@ -137,14 +165,21 @@ def _capture_fixed_dataset(
             export_skeleton=export_skeleton,
             prepare_fixed_view_frame=prepare_frame,
             render_scale=render_scale,
+            dog_view_directory=output / "dog_view" if apollo_dog_view else None,
+            dog_camera_pitch_deg=dog_camera_pitch_deg,
+            dog_camera_hfov_deg=dog_camera_hfov_deg,
+            frame_range=frame_range,
         )
 
     for sample in samples:
         with (output / sample["pose"]).open(encoding="utf-8") as handle:
             position = json.load(handle)["robots"][0]["position_world_m"]
         sample["horizontal_distance_m"] = hypot(*position[:2])
-    viewer = env.unwrapped.cfg.viewer
+        if apollo_dog_view:
+            sample["dog_view_image"] = f"dog_view/{sample['image']}"
+            sample["dog_view_pose"] = f"dog_view/{sample['pose']}"
     manifest = {
+        "robot_model": env.unwrapped.cfg._robot.name(),
         "camera_height_above_local_ground_m": _CAMERA_HEIGHT_M,
         "camera_eye_world_m": viewer.eye,
         "camera_lookat_world_m": viewer.lookat,
@@ -154,6 +189,28 @@ def _capture_fixed_dataset(
     }
     if sequence_metadata is not None:
         manifest["sequence"] = sequence_metadata
+    if apollo_dog_view:
+        mount = env.unwrapped.cfg._robot.sensor_cfgs["cam_front"].offset
+        width, height = calibration.image_size
+        manifest["apollo_lander"] = lander
+        manifest["dog_camera"] = {
+            "mount": "cam_front",
+            "position_in_base_m": mount.pos,
+            "projection": "pinhole",
+            "pitch_up_deg": dog_camera_pitch_deg,
+            "horizontal_fov_deg": dog_camera_hfov_deg,
+            "vertical_fov_deg": degrees(
+                2 * atan(tan(radians(dog_camera_hfov_deg) / 2) * height / width)
+            ),
+        }
+        if dog_camera_pitch_deg == 0.0:
+            manifest["dog_camera"]["forward_axis_in_base"] = "+X"
+        if sequence_metadata is not None and frame_range is None:
+            from srb.cli.commands.agent_snapshot_video import encode_paired_videos
+
+            manifest["videos"] = encode_paired_videos(
+                output, sequence_metadata["fps"], samples
+            )
     (output / "manifest.json").write_text(
         json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
@@ -172,15 +229,20 @@ def collect_dog_pose_dataset(
     export_skeleton: bool = True,
     render_scale: int = 1,
     surface_detail: dict | None = None,
+    apollo_dog_view: bool = False,
+    dog_camera_pitch_deg: float = 0.0,
+    dog_camera_hfov_deg: float = DOG_HORIZONTAL_FOV_DEG,
 ) -> None:
     """Capture an image and pose with an optional skeleton per placement and light."""
     import torch
 
     from srb.cli.commands.agent_runtime import _settle_robots
+    from srb.cli.commands.agent_snapshot_gait import dog_geometry
     from srb.utils.math import rpy_to_quat
 
     task = env.unwrapped
     robot = task.scene["robot"]
+    drop_height = dog_geometry(robot.cfg.spawn.usd_path).drop_height
     terrain_path = _configure_fixed_camera(env)
     set_sunlight = _sunlight_setter(env)
 
@@ -198,7 +260,14 @@ def collect_dog_pose_dataset(
         distance, yaw, (azimuth, elevation, intensity) = cases[index]
         if index % len(_SUNLIGHT) == 0:
             root_pose = joint_position.new_tensor(
-                [[0.0, -distance, ground_z[distance] + 0.62, *rpy_to_quat(0, 0, yaw)]]
+                [
+                    [
+                        0.0,
+                        -distance,
+                        ground_z[distance] + drop_height,
+                        *rpy_to_quat(0, 0, yaw),
+                    ]
+                ]
             )
             robot.reset()
             robot.write_root_pose_to_sim_index(root_pose=root_pose)
@@ -246,6 +315,9 @@ def collect_dog_pose_dataset(
         render_scale=render_scale,
         surface_detail=surface_detail,
         rock_clearings=[(0.0, -distance, 1.25) for distance in ground_z],
+        apollo_dog_view=apollo_dog_view,
+        dog_camera_pitch_deg=dog_camera_pitch_deg,
+        dog_camera_hfov_deg=dog_camera_hfov_deg,
     )
 
 
@@ -260,17 +332,26 @@ def collect_dog_pose_sequence(
     seed: int,
     warmup: int,
     start_xy: tuple[float, float] | None = None,
+    motion_speed: float = 1.0,
     export_skeleton: bool = True,
     render_scale: int = 1,
     surface_detail: dict | None = None,
+    apollo_dog_view: bool = False,
+    dog_camera_pitch_deg: float = 0.0,
+    dog_camera_hfov_deg: float = DOG_HORIZONTAL_FOV_DEG,
+    frame_range: tuple[int, int] | None = None,
 ) -> None:
-    """Animate the robot and sun in a calibrated camera's fixed field of view."""
+    """Render a full motion sequence or a half-open range of its global frame indices."""
     import torch
 
-    from srb.cli.commands.agent_snapshot_gait import scripted_joint_positions
+    from srb.cli.commands.agent_snapshot_gait import (
+        dog_geometry,
+        scripted_joint_positions,
+    )
     from srb.utils.math import rpy_to_quat
 
     robot = env.unwrapped.scene["robot"]
+    walking_height = dog_geometry(robot.cfg.spawn.usd_path).walking_height
     terrain_path = _configure_fixed_camera(env)
     set_sunlight = _sunlight_setter(env)
     rest_joints = robot.data.default_joint_pos.torch
@@ -307,18 +388,21 @@ def collect_dog_pose_sequence(
 
     def prepare_frame(index: int) -> None:
         time_s = index / fps
-        angle = phase + turn_rate * time_s
+        motion_time_s = time_s * motion_speed
+        angle = phase + turn_rate * motion_time_s
         sway_angle = 2.0 * angle + sway
         x, y = position_at_angle(angle)
         vx = turn_rate * (-x_radius * sin(angle) + 0.24 * cos(sway_angle))
         vy = turn_rate * (y_radius * cos(angle) - 0.24 * sin(sway_angle))
         yaw = atan2(vy, vx)
-        root_z = ground_height(x, y) + 0.40
+        root_z = ground_height(x, y) + walking_height
         root_pose = rest_joints.new_tensor(
             [[x, y, root_z, *rpy_to_quat(0.0, 0.0, yaw, deg=False)]]
         )
+        # Both the body and the gait run on motion time. Keeping stride length
+        # in that same time base avoids extra sliding during stance.
         joint_position = scripted_joint_positions(
-            robot, (x, y), root_z, yaw, hypot(vx, vy), time_s, ground_height
+            robot, (x, y), root_z, yaw, hypot(vx, vy), motion_time_s, ground_height
         )
         robot.write_root_pose_to_sim_index(root_pose=root_pose)
         robot.write_root_velocity_to_sim_index(root_velocity=root_velocity)
@@ -331,6 +415,8 @@ def collect_dog_pose_sequence(
         elevation = 42.0 + 20.0 * sin(0.83 * time_s + light_phase)
         intensity = 1080.0 + 280.0 * cos(1.1 * time_s + light_phase)
         set_sunlight(azimuth, elevation, intensity)
+        if frame_range is not None and index < frame_range[0]:
+            return
         sample = _sample_record(
             index, count, azimuth, elevation, intensity, export_skeleton=export_skeleton
         )
@@ -341,7 +427,7 @@ def collect_dog_pose_sequence(
 
     # The curve repeats after one turn. Its root moves at most 0.11 m from
     # the nearest sampled centre, leaving room for feet and rock edges.
-    sweep = min(tau, abs(turn_rate) * (count - 1) / fps)
+    sweep = min(tau, abs(turn_rate) * motion_speed * (count - 1) / fps)
     segments = max(1, ceil(sweep / 0.12))
     signed_sweep = copysign(sweep, turn_rate)
     rock_clearings = [
@@ -361,10 +447,15 @@ def collect_dog_pose_sequence(
         render_scale=render_scale,
         surface_detail=surface_detail,
         rock_clearings=rock_clearings,
+        apollo_dog_view=apollo_dog_view,
+        dog_camera_pitch_deg=dog_camera_pitch_deg,
+        dog_camera_hfov_deg=dog_camera_hfov_deg,
+        frame_range=frame_range,
         sequence_metadata={
             "fps": fps,
             "seed": seed,
             "motion": "scripted_kinematic",
+            "motion_speed": motion_speed,
             "start_xy_world_m": start_xy
             if start_xy is not None
             else (initial_x, initial_y),

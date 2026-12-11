@@ -1,4 +1,4 @@
-"""Project the ShousuoDog articulation onto an RGB snapshot."""
+"""Project the CAD quadruped's articulation onto an RGB snapshot."""
 
 from __future__ import annotations
 
@@ -39,11 +39,11 @@ def draw_shousuo_skeleton(
     try:
         robot = scene["robot"]
         indices = [robot.body_names.index(name) for name in names]
-        # Each child link origin in ShousuoDog is its USD joint anchor.
+        # Each child link origin is its USD joint anchor in both CAD rigs.
         world = robot.data.body_link_pos_w.torch.cpu().numpy()[:, indices]
     except (KeyError, AttributeError, ValueError) as exc:
         raise RuntimeError(
-            "--snapshot-skeleton requires the ShousuoDog articulation."
+            "--snapshot-skeleton requires the ShousuoDog or LYSD501 articulation."
         ) from exc
 
     optical = world @ camera_from_world[:3, :3].T + camera_from_world[:3, 3]
