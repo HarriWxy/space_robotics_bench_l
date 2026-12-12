@@ -11,6 +11,12 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from srb.cli.commands.agent_snapshot_chips import DEFAULT_CHIPS_PER_M2
+from srb.cli.commands.agent_snapshot_gltf import (
+    GroundMaterial,
+    blend_ground_materials,
+    discover_ground_materials,
+    fine_soil_grain,
+)
 
 if TYPE_CHECKING:
     from pxr import UsdGeom, UsdShade
@@ -20,7 +26,7 @@ if TYPE_CHECKING:
     from srb.cli.commands.agent_snapshot_measured import MeasuredGroundPatch
 
 
-_RESOLUTION = 4096
+_RESOLUTION = 8192
 _SEED = 17
 _DETAIL_NORMAL_STRENGTH = 0.65
 _DETAIL_GRAIN_CONTRAST = 0.12  # RMS variation in linear diffuse reflectance.
@@ -29,7 +35,7 @@ _DETAIL_TILE_PX = 1024
 _SMALL_IMPACTS_PER_M2 = 0.43
 _GROUND_GRID_SPACING_M = 0.125
 _GROUND_EDGE_FADE_M = 2.0
-_SOIL_HOLLOWS_PER_M2 = 0.12
+_SOIL_HOLLOWS_PER_M2 = 0.045
 _PATCH_MIN = (-24.0, -32.0)
 _PATCH_MAX = (24.0, 16.0)
 _REFERENCE_PATCH_MIN = (-48.0, -80.0)
@@ -67,6 +73,7 @@ class PreparedLunarGround:
     source_paths: dict[str, Path]
     relief: dict
     patches: tuple[dict, ...]
+    ground_materials: tuple[GroundMaterial, ...] = ()
 
 
 def _terrain_shaders(mesh: UsdGeom.Mesh):
@@ -96,6 +103,7 @@ def prepare_lunar_ground_relief(
     calibration: SnapshotCalibration,
     measured_patch: MeasuredGroundPatch | Sequence[MeasuredGroundPatch] | None = None,
     ground_relief_strength: float = 1.0,
+    prominent_craters: bool = False,
 ) -> PreparedLunarGround:
     """Bake the atlas and author terrain geometry in the current pre-physics edit target."""
     if calibration is None:
@@ -103,7 +111,12 @@ def prepare_lunar_ground_relief(
             "Geometric lunar relief requires a calibrated reference surface."
         )
     return _prepare_ground(
-        mesh, True, calibration, _patch_sequence(measured_patch), ground_relief_strength
+        mesh,
+        True,
+        calibration,
+        _patch_sequence(measured_patch),
+        ground_relief_strength,
+        prominent_craters=prominent_craters,
     )
 
 
@@ -113,6 +126,8 @@ def _prepare_ground(
     calibration: SnapshotCalibration | None,
     patches: Sequence[MeasuredGroundPatch],
     ground_relief_strength: float,
+    *,
+    prominent_craters: bool = False,
 ) -> PreparedLunarGround:
     import cv2
 
@@ -120,6 +135,10 @@ def _prepare_ground(
     close_up = reference_style and calibration is not None
     if not np.isfinite(ground_relief_strength) or not 0 <= ground_relief_strength <= 1:
         raise ValueError("Ground relief strength must be between 0 and 1.")
+    if prominent_craters and not (close_up and ground_relief_strength > 0):
+        raise ValueError(
+            "Prominent craters require a calibrated reference surface with geometric relief."
+        )
     if patches and not close_up:
         raise ValueError(
             "Measured ground patches require a calibrated reference surface."
@@ -152,6 +171,7 @@ def _prepare_ground(
             raise ValueError(f"Cannot read the terrain texture {path}.")
         source_maps.append(image)
 
+    ground_materials = discover_ground_materials() if close_up else ()
     detail_maps = _make_detail_maps(
         *source_maps,
         uv_min,
@@ -161,6 +181,7 @@ def _prepare_ground(
         reference_style=reference_style,
         close_up=close_up,
         measured_patch=patches,
+        ground_materials=ground_materials,
         ground_relief_strength=ground_relief_strength if close_up else 0.0,
     )
     relief_info = {"strength": ground_relief_strength}
@@ -168,6 +189,13 @@ def _prepare_ground(
         from srb.cli.commands.agent_snapshot_ground_mesh import displace_ground_mesh
 
         detail_maps, height_grid = detail_maps[:-1], detail_maps[-1]
+        # relief_info["synthetic_foothills"] = _add_foothills(
+        #     height_grid, patch_min, patch_max, ground_relief_strength
+        # )
+        if prominent_craters:
+            relief_info["synthetic_craters"] = _add_prominent_craters(
+                height_grid, patch_min, patch_max, patches, ground_relief_strength
+            )
         relief_info.update(
             displace_ground_mesh(mesh, height_grid, (patch_min, patch_max)),
             grid_shape=list(height_grid.shape),
@@ -184,7 +212,81 @@ def _prepare_ground(
         tuple(
             patch.metadata(visual_only=not ground_relief_strength) for patch in patches
         ),
+        ground_materials,
     )
+
+
+def bake_lunar_surface_usd(
+    source_usd: Path,
+    directory: Path,
+    *,
+    reference_style: bool = False,
+    calibration: SnapshotCalibration | None = None,
+    measured_patch: MeasuredGroundPatch | Sequence[MeasuredGroundPatch] | None = None,
+    ground_chip_density: float = DEFAULT_CHIPS_PER_M2,
+    ground_band_chip_density: float | None = None,
+    ground_grain_strength: float = 1.0,
+    ground_relief_strength: float = 1.0,
+    prominent_craters: bool = False,
+) -> dict:
+    """Write a reusable terrain layer and the local textures it references."""
+    from pxr import Usd, UsdGeom, UsdUtils
+
+    directory = directory.resolve()
+    stage = Usd.Stage.CreateNew(str(directory / "terrain.usdc"))
+    layer = stage.GetRootLayer()
+    layer.subLayerPaths = [str(source_usd.resolve(strict=True))]
+    root = stage.GetPrimAtPath("/Terrain")
+    mesh = UsdGeom.Mesh.Get(stage, "/Terrain/geom")
+    if not root or not mesh:
+        raise ValueError(f"Missing Apollo terrain mesh in {source_usd}")
+    stage.SetDefaultPrim(root)
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    close_up = reference_style and calibration is not None
+    prepared = _prepare_ground(
+        mesh,
+        reference_style,
+        calibration,
+        _patch_sequence(measured_patch),
+        ground_relief_strength if close_up else 0.0,
+        prominent_craters=prominent_craters,
+    )
+    detail = _author_surface_detail(
+        mesh,
+        directory,
+        prepared,
+        reference_style=reference_style,
+        close_up=close_up,
+        ground_chip_density=ground_chip_density,
+        ground_band_chip_density=ground_band_chip_density,
+        ground_grain_strength=ground_grain_strength,
+    )
+
+    # The cache publisher moves the completed directory after this call. Only
+    # the generated images move with it. The source DEM and scans stay in place.
+    def local_asset_path(asset: str) -> str:
+        path = Path(asset)
+        return (
+            path.relative_to(directory).as_posix()
+            if path.is_relative_to(directory / "surface_detail")
+            else asset
+        )
+
+    UsdUtils.ModifyAssetPaths(layer, local_asset_path)
+    layer.Save()
+    return detail
+
+
+def set_lunar_surface_daylight(env: AnyEnv) -> None:
+    """Use neutral daylight for calibrated reference captures."""
+    import omni.usd
+    from pxr import Usd, UsdLux
+
+    stage = omni.usd.get_context().get_stage()
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        sun = UsdLux.DistantLight.Get(stage, env.unwrapped.cfg.scene.sunlight.prim_path)
+        sun.CreateEnableColorTemperatureAttr().Set(False)
 
 
 def apply_lunar_surface_detail(
@@ -195,14 +297,14 @@ def apply_lunar_surface_detail(
     calibration: SnapshotCalibration | None = None,
     measured_patch: MeasuredGroundPatch | Sequence[MeasuredGroundPatch] | None = None,
     ground_chip_density: float = DEFAULT_CHIPS_PER_M2,
+    ground_band_chip_density: float | None = None,
     ground_grain_strength: float = 1.0,
     ground_relief_strength: float | None = None,
     prepared_relief: PreparedLunarGround | None = None,
 ) -> dict:
     """Add near-field regolith detail to the live terrain material."""
-    import cv2
     import omni.usd
-    from pxr import Sdf, Usd, UsdGeom, UsdLux, UsdShade, Vt
+    from pxr import Sdf, Usd, UsdGeom
 
     stage = omni.usd.get_context().get_stage()
     scenery = Sdf.Path(env.unwrapped.cfg.scene.scenery.prim_path)
@@ -223,6 +325,37 @@ def apply_lunar_surface_detail(
         raise ValueError(
             "The prepared terrain requires matching calibrated reference settings."
         )
+    if close_up:
+        set_lunar_surface_daylight(env)
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        return _author_surface_detail(
+            mesh,
+            output,
+            prepared_relief,
+            reference_style=reference_style,
+            close_up=close_up,
+            ground_chip_density=ground_chip_density,
+            ground_band_chip_density=ground_band_chip_density,
+            ground_grain_strength=ground_grain_strength,
+        )
+
+
+def _author_surface_detail(
+    mesh: UsdGeom.Mesh,
+    output: Path,
+    prepared_relief: PreparedLunarGround,
+    *,
+    reference_style: bool,
+    close_up: bool,
+    ground_chip_density: float,
+    ground_band_chip_density: float | None,
+    ground_grain_strength: float,
+) -> dict:
+    """Author the generated maps, UVs, material bindings and chip instances."""
+    import cv2
+    from pxr import Sdf, UsdGeom, UsdShade, Vt
+
+    stage = mesh.GetPrim().GetStage()
     material, albedo, normal, roughness, occlusion = _terrain_shaders(mesh)
     material_path = material.GetPath()
     patch_min, patch_max = prepared_relief.bounds
@@ -242,62 +375,54 @@ def apply_lunar_surface_detail(
     # Apply the near-field mapping directly to the primary UVs so RTX's
     # preview-surface shader reads them even without a transform node.
     # Preserve the original UVs for any channels still using the coarse bake.
-    with Usd.EditContext(stage, stage.GetSessionLayer()):
-        if close_up:
-            # Use a neutral daylight balance for the photographic reference.
-            # The collector still drives the solar direction and intensity per frame.
-            sun = UsdLux.DistantLight.Get(
-                stage, env.unwrapped.cfg.scene.sunlight.prim_path
-            )
-            sun.CreateEnableColorTemperatureAttr().Set(False)
-        primvars = UsdGeom.PrimvarsAPI(mesh.GetPrim())
-        st = primvars.GetPrimvar("st")
-        original_st = st.Get()
-        coarse_st = primvars.CreatePrimvar(
-            "st1", st.GetTypeName(), st.GetInterpolation()
+    primvars = UsdGeom.PrimvarsAPI(mesh.GetPrim())
+    st = primvars.GetPrimvar("st")
+    original_st = st.Get()
+    coarse_st = primvars.CreatePrimvar("st1", st.GetTypeName(), st.GetInterpolation())
+    coarse_st.Set(original_st)
+    if st.IsIndexed():
+        coarse_st.SetIndices(st.GetIndices())
+    detail_st = (np.asarray(original_st) - uv_min) / (uv_max - uv_min)
+    st.Set(Vt.Vec2fArray.FromNumpy(detail_st.astype(np.float32)))
+
+    reader = UsdShade.Shader.Define(stage, material_path.AppendChild("CoarseUV"))
+    reader.CreateIdAttr("UsdPrimvarReader_float2")
+    reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("st1")
+    coarse_uv = reader.CreateOutput("result", Sdf.ValueTypeNames.Float2)
+    for shader in (occlusion,) if close_up else (roughness, occlusion):
+        shader.GetInput("st").ConnectToSource(coarse_uv)
+
+    for shader, path in map_targets:
+        shader.GetInput("file").Set(Sdf.AssetPath(str(path.resolve())))
+        for axis in ("wrapS", "wrapT"):
+            shader.CreateInput(axis, Sdf.ValueTypeNames.Token).Set("clamp")
+
+    if close_up:
+        original_gray = cv2.cvtColor(prepared_relief.source_albedo, cv2.COLOR_BGR2GRAY)
+        h, w = original_gray.shape
+        # Use the same local neutral reference as the high-resolution atlas.
+        x0, y0 = np.floor((uv_min[0] * w, (1 - uv_max[1]) * h)).astype(int)
+        x1, y1 = np.ceil((uv_max[0] * w, (1 - uv_min[1]) * h)).astype(int)
+        gray_center = np.median(original_gray[max(0, y0) : y1, max(0, x0) : x1]) / 255.0
+        fine_soil = next(
+            (m for m in prepared_relief.ground_materials if m.role == "fine_soil"), None
         )
-        coarse_st.Set(original_st)
-        if st.IsIndexed():
-            coarse_st.SetIndices(st.GetIndices())
-        detail_st = (np.asarray(original_st) - uv_min) / (uv_max - uv_min)
-        st.Set(Vt.Vec2fArray.FromNumpy(detail_st.astype(np.float32)))
+        _bind_detail_normal(
+            material,
+            folder,
+            uv_min,
+            uv_max,
+            patch_width_m,
+            ground_grain_strength,
+            prepared_relief.source_paths,
+            float(gray_center),
+            fine_soil,
+        )
+        from srb.cli.commands.agent_snapshot_chips import add_ground_chips
 
-        reader = UsdShade.Shader.Define(stage, material_path.AppendChild("CoarseUV"))
-        reader.CreateIdAttr("UsdPrimvarReader_float2")
-        reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("st1")
-        coarse_uv = reader.CreateOutput("result", Sdf.ValueTypeNames.Float2)
-        for shader in (occlusion,) if close_up else (roughness, occlusion):
-            shader.GetInput("st").ConnectToSource(coarse_uv)
-
-        for shader, path in map_targets:
-            shader.GetInput("file").Set(Sdf.AssetPath(str(path.resolve())))
-            for axis in ("wrapS", "wrapT"):
-                shader.CreateInput(axis, Sdf.ValueTypeNames.Token).Set("clamp")
-
-        if close_up:
-            original_gray = cv2.cvtColor(
-                prepared_relief.source_albedo, cv2.COLOR_BGR2GRAY
-            )
-            h, w = original_gray.shape
-            # Use the same local neutral reference as the high-resolution atlas.
-            x0, y0 = np.floor((uv_min[0] * w, (1 - uv_max[1]) * h)).astype(int)
-            x1, y1 = np.ceil((uv_max[0] * w, (1 - uv_min[1]) * h)).astype(int)
-            gray_center = (
-                np.median(original_gray[max(0, y0) : y1, max(0, x0) : x1]) / 255.0
-            )
-            _bind_detail_normal(
-                material,
-                folder,
-                uv_min,
-                uv_max,
-                patch_width_m,
-                ground_grain_strength,
-                prepared_relief.source_paths,
-                float(gray_center),
-            )
-            from srb.cli.commands.agent_snapshot_chips import add_ground_chips
-
-            chips = add_ground_chips(mesh, (patch_min, patch_max), ground_chip_density)
+        chips = add_ground_chips(
+            mesh, (patch_min, patch_max), ground_chip_density, ground_band_chip_density
+        )
 
     metadata = {
         "synthetic_surface_detail": True,
@@ -313,9 +438,12 @@ def apply_lunar_surface_detail(
         metadata["style"] = "reference"
         metadata["style_version"] = 7 if close_up else 2
     if close_up:
+        metadata["gltf_ground_materials"] = [
+            material.metadata() for material in prepared_relief.ground_materials
+        ]
         metadata["ground_relief"] = prepared_relief.relief
         if prepared_relief.relief["strength"] > 0:
-            metadata["style_version"] = 9
+            metadata["style_version"] = 10
         metadata["embedded_chips"] = chips
         metadata["roughness"] = (
             (folder / "roughness.png").relative_to(output).as_posix()
@@ -328,14 +456,19 @@ def apply_lunar_surface_detail(
             "shader": "LunarRegolith (OmniPBRBase)",
             "filename_next_to_normal": "detail_normal.png",
             "grain_filename_next_to_normal": "detail_grain.png",
-            "source": "synthetic metric grain, shared fine normal and reflectance",
+            "source": (
+                f"high-pass glTF {fine_soil.name} diffuse and tangent normal"
+                if fine_soil
+                else "synthetic metric grain, shared fine normal and reflectance"
+            ),
             "sampling": "hex tiling with shared terrain-UV rotations, offsets and unit scale",
             "linear_grain_contrast": _DETAIL_GRAIN_CONTRAST * ground_grain_strength,
             "tile_size_m": _DETAIL_TILE_SIZE_M,
             "size_px": _DETAIL_TILE_PX,
             "strength": _DETAIL_NORMAL_STRENGTH * ground_grain_strength,
-            "seed": _SEED + 1,
         }
+        if fine_soil is None:
+            metadata["detail_normal"]["seed"] = _SEED + 1
         metadata["sun_color_temperature_enabled"] = False
         metadata["patch_selection"] = (
             "fixed_camera" if patch_min == _PATCH_MIN else "wide_fallback"
@@ -389,6 +522,7 @@ def _bind_detail_normal(
     grain_strength: float,
     distant_maps: dict[str, Path],
     gray_center: float,
+    fine_soil: GroundMaterial | None = None,
 ) -> None:
     """Add an RTX MDL output alongside the existing USD Preview Surface."""
     import cv2
@@ -414,7 +548,9 @@ def _bind_detail_normal(
 
     detail_path = folder / "detail_normal.png"
     grain_path = folder / "detail_grain.png"
-    normal_map, grain_map = _make_grain_maps()
+    normal_map, grain_map = (
+        fine_soil_grain(fine_soil, _DETAIL_TILE_PX) if fine_soil else _make_grain_maps()
+    )
     write_map(detail_path, normal_map)
     write_map(grain_path, grain_map)
     texture("diffuse_texture", folder / "albedo.png", "sRGB")
@@ -583,6 +719,7 @@ def _make_detail_maps(
     close_up: bool = False,
     measured_patch: MeasuredGroundPatch | Sequence[MeasuredGroundPatch] | None = None,
     ground_relief_strength: float = 0.0,
+    ground_materials: tuple[GroundMaterial, ...] = (),
 ) -> tuple[np.ndarray, ...]:
     import cv2
 
@@ -618,11 +755,11 @@ def _make_detail_maps(
     pebble_layers = ((0.17, 0.60, 0.038), (0.057, 0.47, 0.015))
     if close_up:
         layers = (
-            (9.0, 0.068, 0.090),
-            (2.6, 0.040, 0.060),
-            (0.64, 0.029, 0.0220),
-            (0.15, 0.035, 0.003),
-            (0.038, 0.045, 0.0009),
+            (3.0, 0.068, 0.120),
+            (1.6, 0.070, 0.090),
+            (0.64, 0.065, 0.0420),
+            (0.15, 0.055, 0.006),
+            (0.038, 0.045, 0.001),
         )
         pebble_layers = ((0.13, 0.24, 0.020), (0.054, 0.18, 0.0075))
     elif reference_style:
@@ -670,7 +807,7 @@ def _make_detail_maps(
         del depth, infill
         # Fine dust has little intrinsic contrast. Broken material has more
         # grain-to-grain variation even at the same illumination.
-        color += (0.030 + 0.035 * band) * noise(0.018)
+        color += (0.012 + 0.053 * band) * noise(0.018)
     if reference_style:
         # Broken rock occurs in patches and along exposed sections of crater rims.
         gravel = np.clip(1.8 * (noise(6.4) - 0.10), 0.0, 1.0)
@@ -696,8 +833,10 @@ def _make_detail_maps(
             # This layer already contributes at unit strength. Use the raw
             # mask to give dust 0.7x and gravel on exposed rims up to 1.5x.
             relief += fine_soil_relief * (0.8 * gravel - 0.3)
-        gravel *= 0.85
-        gravel += 0.15
+        # Retain just a trace of pebble relief on the close-up dust plain.
+        floor = 0.05 if close_up else 0.15
+        gravel *= 1.0 - floor
+        gravel += floor
 
     for cell_size_m, contrast, height_m in pebble_layers:
         pebbles = noise(cell_size_m)
@@ -722,6 +861,22 @@ def _make_detail_maps(
         coarse_gray -= np.median(coarse_gray[::8, ::8])
         base = 128.0 if close_up else 111.0
         brightness = (base + np.clip(0.45 * coarse_gray, -10, 10)) * color
+        if ground_materials and band is not None:
+            # Expose patches of coarser soil on local rises between dust-filled lows.
+            rise = relief - _smooth_ground(relief, 0.85, texel_size_m)
+            exposed = np.clip((rise - 0.015) / 0.080, 0.0, 1.0)
+            material_band = np.maximum(band, 0.75 * exposed)
+            brightness += 20.0 * (material_band - band)
+            blend_ground_materials(
+                ground_materials,
+                brightness,
+                (dh_drow, dh_dx),
+                roughness,
+                material_band,
+                texel_size_m,
+                patch_min_xy[0],
+                patch_max_xy[1],
+            )
         tints = []
         for patch in patches:
             tint = patch.blend(
@@ -812,6 +967,47 @@ def _split_ground_relief(
     return grid
 
 
+def _add_foothills(
+    heights: np.ndarray,
+    low: tuple[float, float],
+    high: tuple[float, float],
+    strength: float,
+) -> list[dict]:
+    """Raise two curving spurs around the station's open valley floor, in world metres."""
+    x = np.linspace(low[0], high[0], heights.shape[1], dtype=np.float32)[None, :]
+    y = np.linspace(high[1], low[1], heights.shape[0], dtype=np.float32)[:, None]
+    edge_distance = np.minimum(
+        np.minimum(x - low[0], high[0] - x), np.minimum(y - low[1], high[1] - y)
+    )
+    fade = np.clip(edge_distance / _GROUND_EDGE_FADE_M, 0.0, 1.0)
+    fade = fade * fade * (3.0 - 2.0 * fade)
+    foothills = []
+    # Centre, bearing east of north, half length, half width, crest rise and bend.
+    # The taller eastern spur is on the left when looking south along the route.
+    for cx, cy, bearing_deg, length, width, rise, bend in (
+        (11.5, -12.5, 26.0, 19.0, 10.1, 4.8, 1.2),
+        (-7.5, -22.5, -68.0, 12.8, 6.8, 1.7, 0.65),
+    ):
+        bearing = np.deg2rad(bearing_deg)
+        dx, dy = x - cx, y - cy
+        along = dx * np.sin(bearing) + dy * np.cos(bearing)
+        across = dx * np.cos(bearing) - dy * np.sin(bearing)
+        across -= bend * np.sin(along / 5.5)
+        # A zero derivative at each toe leaves the valley floor continuous.
+        profile = np.maximum(0.0, 1.0 - (along / length) ** 2 - (across / width) ** 2)
+        heights += strength * rise * fade * profile**2
+        foothills.append(
+            {
+                "center_xy_m": [cx, cy],
+                "bearing_deg_east_of_north": bearing_deg,
+                "half_length_m": length,
+                "half_width_m": width,
+                "crest_rise_m": rise * strength,
+            }
+        )
+    return foothills
+
+
 def _add_soil_hollows(
     heights: np.ndarray,
     low: tuple[float, float],
@@ -826,7 +1022,16 @@ def _add_soil_hollows(
     count = round(_SOIL_HOLLOWS_PER_M2 * width * (high[1] - low[1]))
     radii = 0.36 / (1.0 - rng.random(count) * (1.0 - 0.36 / 1.55))
     hollows = np.zeros_like(heights)
-    _stamp_craters(hollows, None, None, rng, spacing, radii, depth_range=(0.14, 0.27))
+    _stamp_craters(
+        hollows,
+        None,
+        None,
+        rng,
+        spacing,
+        radii,
+        degraded=True,
+        depth_range=(0.14, 0.27),
+    )
 
     x = np.linspace(low[0], high[0], heights.shape[1], dtype=np.float32)[None, :]
     y = np.linspace(high[1], low[1], heights.shape[0], dtype=np.float32)[:, None]
@@ -842,6 +1047,51 @@ def _add_soil_hollows(
         dy = np.maximum(np.maximum(south - y, y - north), 0.0)
         np.minimum(weight, np.hypot(dx, dy) / 0.5, out=weight)
     heights += strength * hollows * weight * weight * (3.0 - 2.0 * weight)
+
+
+def _add_prominent_craters(
+    heights: np.ndarray,
+    low: tuple[float, float],
+    high: tuple[float, float],
+    patches: Sequence[MeasuredGroundPatch],
+    strength: float,
+) -> list[dict]:
+    """Sculpt a few fixed landmarks in the Apollo station's near field, in metres."""
+    x = np.linspace(low[0], high[0], heights.shape[1], dtype=np.float32)[None, :]
+    y = np.linspace(high[1], low[1], heights.shape[0], dtype=np.float32)[:, None]
+    placed = []
+    # Centre XY, mean rim radius, excavation depth and angular offset (radians).
+    for cx, cy, radius, depth, phase in (
+        (0.3, -13.4, 1.6, 0.56, 0.3),
+        (-4.1, -6.8, 1.05, 0.35, 1.8),
+        (-1.0, -1.9, 0.70, 0.24, 3.2),
+        (2.75, -11.35, 0.76, 0.20, 4.7),
+    ):
+        extent = 1.6 * radius
+        # Leave each measured height sample and its blend zone intact.
+        if any(
+            np.hypot(max(west - cx, cx - east, 0), max(south - cy, cy - north, 0))
+            <= extent + 0.5
+            for (west, south), (east, north) in (patch.bounds for patch in patches)
+        ):
+            continue
+        radial_m = np.hypot(x - cx, y - cy)
+        angle = np.arctan2(y - cy, x - cx) - phase
+        outline = 1.0 + 0.055 * np.cos(2 * angle) + 0.04 * np.sin(3 * angle)
+        distance = radial_m / (radius * outline)
+        bowl = np.maximum(1.0 - distance**2, 0.0) ** 1.5
+        lip = np.exp(-(((distance - 1.0) / 0.19) ** 2))
+        lip *= 0.76 + 0.24 * np.cos(3 * angle + phase)
+        offset = depth * strength * (0.32 * lip - bowl)
+        heights += np.where(radial_m < extent, offset, 0.0)
+        placed.append(
+            {
+                "center_xy_m": [cx, cy],
+                "radius_m": radius,
+                "excavation_depth_m": depth * strength,
+            }
+        )
+    return placed
 
 
 def _smooth_ground(

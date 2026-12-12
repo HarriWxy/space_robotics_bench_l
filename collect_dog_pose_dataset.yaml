@@ -1,0 +1,37 @@
+# 在仓库根目录运行 python collect_dog_pose_dataset.py 即可采集。
+# 命令行可临时覆盖同名设置。相对路径以本文件所在目录为准。
+
+# 保存位置和设备。{timestamp} 每次启动时替换为当前时间，已有数据不会被覆盖。
+output: logs/dog_pose/ce4_{timestamp}
+parallel_gpus: [0, 1]     # 单卡填 [0]。预览、静态或只采一帧时自动使用首卡。
+writer_threads: 2
+terrain_cache: .cache/dog_pose_terrain
+
+# 机器人与运动。每组 360 帧，12 FPS，视频时长 30 秒。
+robot: lysd501
+dynamic_frames: 360     # 填 null 切换到静态距离和朝向采集。
+fps: 12
+groups: 1
+seed: 49
+start_xy: [0, -7.5]     # 世界坐标，单位为米。填 null 由 seed 决定起点。
+motion_speed: 0.5       # 控制行进和步态速度，保持帧率不变。
+# distances: [2, 4, 6, 8]    # 静态采集距离，单位为米
+# yaws: [0, 90, 180, 270]    # 静态采集朝向，单位为度
+
+# 相机和图像。仅拍固定机位时，把 apollo_dog_view 改为 false。
+calibration: dog/camera_calibration_1920x1080.example.json
+apollo_dog_view: true
+dog_camera_pitch: 12    # 度，正值朝上
+dog_camera_hfov: 105    # 水平视场角，单位为度
+render_scale: 2         # 内部渲染倍率，保存尺寸由标定文件决定
+warmup: 16
+no_skeleton: true
+
+# 月面。实测 NPZ 默认读取 dog/ground_patches.yaml，临时停用可加 --no-measured-ground。
+reference_surface: true
+no_measured_ground: false
+ground_grain_strength: 0.95
+ground_relief_strength: 1.0
+ground_chip_density: 1         # 普通区域每平方米碎石数
+ground_band_chip_density: 90   # 碎石带最密处每平方米碎石数
+prominent_craters: false

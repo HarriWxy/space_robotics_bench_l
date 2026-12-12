@@ -8,15 +8,145 @@ import os
 import re
 import shutil
 import sys
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 _TASK = "srb/locomotion_velocity_tracking"
+_DEFAULT_CAPTURE_CONFIG = Path(__file__).resolve().with_suffix(".yaml")
+_DEFAULT_GROUND_PATCH_CONFIG = (
+    Path(__file__).resolve().parent / "dog" / "ground_patches.yaml"
+)
 _CAPTURE_FILE = re.compile(
     r"(?:frame(?:_[0-9]{6,})?|overview)\.(?:png|pose\.json|skeleton\.png)|manifest\.json"
 )
 _GROUP_DIR = re.compile(r"group_[0-9]{3,}")
 _DOG_VIEW_FILE = re.compile(r"frame(?:_[0-9]{6,})?\.(?:png|pose\.json)")
+
+
+def _capture_options(
+    parser: argparse.ArgumentParser, config: Path | None, cli: list[str]
+) -> list[str]:
+    """Expand one preset into ordinary collector options before launching any workers."""
+    flags = {arg.partition("=")[0] for arg in cli if arg.startswith("-")}
+    if flags & {"-h", "--help"}:
+        return cli
+    if config is None:
+        # Existing commands and GPU workers already supply their own camera mode.
+        if flags & {"--calibration", "--lunar-overview"}:
+            return cli
+        config = _DEFAULT_CAPTURE_CONFIG
+
+    import yaml
+
+    config = config.expanduser().absolute()
+    try:
+        data = yaml.safe_load(config.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        parser.error(f"Cannot read capture config {config}: {exc}")
+    if not isinstance(data, dict):
+        parser.error(f"{config}: expected a YAML mapping of capture options")
+
+    # Reuse the CLI's argument types, choices and range checks. A command-line
+    # selection replaces the entire group, e.g. --device replaces parallel_gpus.
+    actions = {
+        flag[2:].replace("-", "_"): (flag, action)
+        for action in parser._actions
+        for flag in action.option_strings
+        if flag.startswith("--")
+        and flag not in {"--help", "--config", "--overwrite", "--worker-frame-range"}
+    }
+    skip = flags.copy()
+    for group in parser._mutually_exclusive_groups:
+        options = {
+            opt for action in group._group_actions for opt in action.option_strings
+        }
+        if flags & options:
+            skip.update(options)
+    if "--preview" in flags or data.get("preview") is True:
+        skip.add("--output")
+    if (
+        "--dynamic-frames" not in flags
+        and "dynamic_frames" in data
+        and data["dynamic_frames"] is None
+    ):
+        skip.update({"--start-xy", "--groups", "--motion-speed"})
+    if "--apollo-dog-view" not in flags and data.get("apollo_dog_view") is False:
+        skip.update({"--dog-camera-pitch", "--dog-camera-hfov"})
+    if "--no-surface-detail" in flags or (
+        "--reference-surface" not in flags and data.get("reference_surface") is False
+    ):
+        skip.update(opt for opt, _ in actions.values() if opt.startswith("--ground-"))
+        skip.update(
+            {"--prominent-craters", "--measured-ground-patch", "--terrain-cache"}
+        )
+
+    preset = []
+    for key, value in data.items():
+        if key not in actions:
+            parser.error(f"{config}: unsupported capture option {key!r}")
+        flag, action = actions[key]
+        if flag in skip or value is None:
+            continue
+        if action.nargs == 0:
+            if not isinstance(value, bool):
+                parser.error(f"{config}: {key} must be true or false")
+            if value:
+                preset.append(flag)
+        elif action.type is Path:
+            paths = value if key == "measured_ground_patch" else [value]
+            if not isinstance(paths, list) or not paths:
+                parser.error(f"{config}: {key} must be a nonempty list of paths")
+            for entry in paths:
+                if not isinstance(entry, str) or not entry.strip():
+                    parser.error(f"{config}: {key} requires a nonempty path")
+                if key == "output":
+                    entry = entry.replace(
+                        "{timestamp}", datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                    )
+                preset.append(f"{flag}={config.parent / Path(entry).expanduser()}")
+        elif action.nargs is not None:
+            if (
+                not isinstance(value, list)
+                or not value
+                or any(type(x) not in (int, float) for x in value)
+            ):
+                parser.error(f"{config}: {key} must be a nonempty list of numbers")
+            preset.extend([flag, *map(str, value)])
+        else:
+            if type(value) not in (str, int, float):
+                parser.error(f"{config}: {key} requires a single value")
+            preset.append(f"{flag}={value}")
+    print(f"[capture] Using {config}", flush=True)
+    return preset + cli
+
+
+def _ground_patch_paths(config: Path) -> list[Path]:
+    """Read ordered NPZ paths relative to the YAML file, independent of the working directory."""
+    import yaml
+
+    try:
+        data = yaml.safe_load(config.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise ValueError(f"Cannot read ground patch config {config}: {exc}") from exc
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"patches"}
+        or not isinstance(data["patches"], (list, type(None)))
+    ):
+        raise ValueError(f"{config}: expected a YAML 'patches' list of NPZ paths")
+    entries = data["patches"]
+    if entries is None:  # All the list items may have been commented out.
+        return []
+    paths = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError(f"{config}: patches[{index}] must be a nonempty NPZ path")
+        path = config.parent / Path(entry).expanduser()
+        if not path.is_file():
+            raise ValueError(f"{config}: patches[{index}] file not found: {path}")
+        paths.append(path)
+    return paths
 
 
 def _parse_args() -> argparse.Namespace:
@@ -26,17 +156,34 @@ def _parse_args() -> argparse.Namespace:
         _positive_int_arg,
     )
     from srb.cli.commands.agent_snapshot_calibration import load_snapshot_calibration
-    from srb.cli.commands.agent_snapshot_chips import DEFAULT_CHIPS_PER_M2
+    from srb.cli.commands.agent_snapshot_chips import (
+        DEFAULT_BAND_CHIPS_PER_M2,
+        DEFAULT_CHIPS_PER_M2,
+    )
     from srb.cli.commands.agent_snapshot_render import DOG_HORIZONTAL_FOV_DEG
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    selection = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selection.add_argument(
+        "--config",
+        type=Path,
+        metavar="FILE.yaml",
+        help="Capture preset. Without an explicit camera mode, the default is "
+        "collect_dog_pose_dataset.yaml next to this script. CLI options take priority.",
+    )
+    preset, cli = selection.parse_known_args()
+    parser = argparse.ArgumentParser(description=__doc__, parents=[selection])
     parser.add_argument(
         "--robot",
         choices=("shousuo_dog", "lysd501"),
         help="Select the dog model. Defaults to the robot in dog/stand.yaml.",
     )
     parser.add_argument(
-        "--output", required=True, type=Path, help="Dataset output directory."
+        "--output", type=Path, help="Output directory, required for dataset capture."
+    )
+    parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="Open the first sample in the SRB window without exporting the dataset.",
     )
     parser.add_argument(
         "--overwrite",
@@ -106,6 +253,14 @@ def _parse_args() -> argparse.Namespace:
         default=2,
         help="Internal render resolution multiplier. Output uses the calibrated size.",
     )
+    parser.add_argument(
+        "--writer-threads",
+        type=_nonnegative_int_arg,
+        default=2,
+        metavar="N",
+        help="Background frame writers per rendering process (default 2). "
+        "Use 0 to save synchronously.",
+    )
     surface = parser.add_mutually_exclusive_group()
     surface.add_argument(
         "--no-surface-detail",
@@ -116,7 +271,16 @@ def _parse_args() -> argparse.Namespace:
     surface.add_argument(
         "--reference-surface",
         action="store_true",
-        help="Render gray lunar soil, shallow craters, and scattered Apollo rock samples (overview default).",
+        help="Render gray lunar soil and scattered Apollo rocks (overview default). "
+        "Calibrated views add foothills and a debris belt and use compatible local "
+        "ground_grey and rocks_ground_09 glTF texture packs when installed in dog/.",
+    )
+    parser.add_argument(
+        "--terrain-cache",
+        type=Path,
+        metavar="DIR",
+        help="Bake the generated static lunar surface to a reusable USD in DIR. "
+        "Matching captures and GPU workers share one terrain asset.",
     )
     parser.add_argument(
         "--ground-grain-strength",
@@ -133,18 +297,47 @@ def _parse_args() -> argparse.Namespace:
         "1 uses the full terrain displacement (default), 0 uses the original mesh.",
     )
     parser.add_argument(
+        "--prominent-craters",
+        action="store_true",
+        help="Add fixed metre-scale impact bowls and raised rims to the calibrated "
+        "reference terrain mesh. Requires positive --ground-relief-strength.",
+    )
+    parser.add_argument(
         "--ground-chip-density",
         type=_finite_float_arg,
         metavar="PER_M2",
         help=f"Small embedded fragments per square metre on the plain in calibrated "
-        f"--reference-surface captures (default {DEFAULT_CHIPS_PER_M2:g}, 0 disables them).",
+        f"--reference-surface captures (default {DEFAULT_CHIPS_PER_M2:g}).",
     )
     parser.add_argument(
+        "--ground-band-chip-density",
+        type=_finite_float_arg,
+        metavar="PER_M2",
+        help="Small fragments per square metre in the most exposed parts of the debris "
+        f"belt. Defaults to the larger of {DEFAULT_BAND_CHIPS_PER_M2:g} and four "
+        "times the plain density, or 0 "
+        "when the plain density is 0.",
+    )
+    ground = parser.add_mutually_exclusive_group()
+    ground.add_argument(
         "--measured-ground-patch",
         action="append",
         type=Path,
         metavar="PATCH.npz",
-        help="Place a metric soil sample on the calibrated --reference-surface terrain. Repeat for non-overlapping samples.",
+        help="Override the default patch list. Repeat for non-overlapping samples "
+        "on the calibrated --reference-surface terrain.",
+    )
+    ground.add_argument(
+        "--ground-patch-config",
+        type=Path,
+        metavar="FILE.yaml",
+        help="Read a 'patches' list of NPZ paths relative to this YAML file. "
+        "Calibrated --reference-surface runs automatically use dog/ground_patches.yaml if present.",
+    )
+    ground.add_argument(
+        "--no-measured-ground",
+        action="store_true",
+        help="Ignore the default patch list for this run.",
     )
     devices = parser.add_mutually_exclusive_group()
     devices.add_argument(
@@ -192,8 +385,7 @@ def _parse_args() -> argparse.Namespace:
         "--motion-speed",
         type=_finite_float_arg,
         metavar="FACTOR",
-        help="Scale the dynamic dog's movement and step cadence. Use 0.8 for "
-        "20 percent slower motion. The default is 1.0.",
+        help="Scale the dynamic dog's movement and step cadence (default 0.8).",
     )
     parser.add_argument(
         "--seed",
@@ -201,7 +393,22 @@ def _parse_args() -> argparse.Namespace:
         default=0,
         help="Seed for the first dynamic group. Each following group adds one.",
     )
-    args = parser.parse_args()
+    argv = _capture_options(parser, preset.config, cli)
+    args = parser.parse_args(argv)
+    args.capture_argv = argv
+    if (
+        args.parallel_gpus
+        and (args.preview or args.dynamic_frames in (None, 1))
+        and not any(arg.partition("=")[0] == "--parallel-gpus" for arg in cli)
+    ):
+        args.parallel_gpus = args.parallel_gpus[:1]
+    if args.preview:
+        if args.overwrite:
+            parser.error("--overwrite is only used for dataset capture")
+        if args.worker_frame_range or len(args.parallel_gpus or ()) > 1:
+            parser.error("--preview uses a single GPU")
+    elif args.output is None:
+        parser.error("--output is required for dataset capture")
     if args.parallel_gpus:
         if len(set(args.parallel_gpus)) != len(args.parallel_gpus):
             parser.error("--parallel-gpus requires distinct CUDA device indices")
@@ -223,6 +430,7 @@ def _parse_args() -> argparse.Namespace:
         for value in (
             args.ground_grain_strength,
             args.ground_chip_density,
+            args.ground_band_chip_density,
             args.ground_relief_strength,
         )
     ) and not (args.reference_surface and args.calibration):
@@ -233,6 +441,15 @@ def _parse_args() -> argparse.Namespace:
         args.ground_relief_strength = 1.0
     elif not 0.0 <= args.ground_relief_strength <= 1.0:
         parser.error("--ground-relief-strength must be between 0 and 1")
+    if args.prominent_craters and not (
+        args.reference_surface
+        and args.calibration
+        and args.ground_relief_strength > 0.0
+    ):
+        parser.error(
+            "--prominent-craters requires --reference-surface, --calibration, "
+            "and a positive --ground-relief-strength"
+        )
     if args.ground_grain_strength is None:
         args.ground_grain_strength = 1.0
     elif not 0.0 <= args.ground_grain_strength <= 1.0:
@@ -241,12 +458,19 @@ def _parse_args() -> argparse.Namespace:
         args.ground_chip_density = DEFAULT_CHIPS_PER_M2
     elif args.ground_chip_density < 0:
         parser.error("--ground-chip-density must be nonnegative")
+    if args.ground_band_chip_density is not None and args.ground_band_chip_density < 0:
+        parser.error("--ground-band-chip-density must be nonnegative")
 
-    args.output = args.output.expanduser().resolve()
-    if args.output.exists() and not args.output.is_dir():
-        parser.error("--output must point to a directory")
-    if args.output.is_dir() and not args.overwrite and any(args.output.iterdir()):
-        parser.error("--output must be new or empty unless --overwrite is set")
+    if args.output is not None:
+        args.output = args.output.expanduser().resolve()
+        if args.output.exists() and not args.output.is_dir():
+            parser.error("--output must point to a directory")
+        if args.output.is_dir() and not args.overwrite and any(args.output.iterdir()):
+            parser.error("--output must be new or empty unless --overwrite is set")
+    if args.terrain_cache is not None:
+        args.terrain_cache = args.terrain_cache.expanduser().resolve()
+        if args.terrain_cache.exists() and not args.terrain_cache.is_dir():
+            parser.error("--terrain-cache must point to a directory")
     if any(not 1.0 <= distance <= 10.0 for distance in args.distances):
         parser.error("--distances must be between 1 and 10 meters")
     if args.lunar_overview and args.dynamic_frames is not None:
@@ -267,20 +491,38 @@ def _parse_args() -> argparse.Namespace:
         args.dog_camera_hfov = DOG_HORIZONTAL_FOV_DEG
     elif not 0.0 < args.dog_camera_hfov < 180.0:
         parser.error("--dog-camera-hfov must be between 0 and 180 degrees (exclusive)")
-    if args.apollo_dog_view and args.dynamic_frames and shutil.which("ffmpeg") is None:
+    if (
+        args.apollo_dog_view
+        and args.dynamic_frames
+        and not args.preview
+        and shutil.which("ffmpeg") is None
+    ):
         parser.error("ffmpeg is required to save the two --apollo-dog-view videos")
     if args.dynamic_frames is None and (args.groups != 1 or args.start_xy is not None):
         parser.error("--groups and --start-xy require --dynamic-frames")
     if args.motion_speed is None:
-        args.motion_speed = 1.0
+        args.motion_speed = 0.8 if args.dynamic_frames is not None else 1.0
     elif args.dynamic_frames is None or args.motion_speed <= 0.0:
         parser.error("--motion-speed requires a positive factor and --dynamic-frames")
     args.calibration_path = None
-    if args.measured_ground_patch is not None:
-        if not args.reference_surface or args.calibration is None:
+    if not args.reference_surface or args.calibration is None:
+        if args.measured_ground_patch or args.ground_patch_config:
             parser.error(
-                "--measured-ground-patch requires --reference-surface and --calibration"
+                "--measured-ground-patch and --ground-patch-config require "
+                "--reference-surface and --calibration"
             )
+    elif not args.measured_ground_patch and not args.no_measured_ground:
+        config = args.ground_patch_config
+        if config is None and _DEFAULT_GROUND_PATCH_CONFIG.exists():
+            config = _DEFAULT_GROUND_PATCH_CONFIG
+        if config is not None:
+            try:
+                paths = _ground_patch_paths(config.expanduser())
+            except ValueError as exc:
+                parser.error(str(exc))
+            args.measured_ground_patch = paths or None
+            print(f"[ground] Selected {len(paths)} patches from {config}", flush=True)
+    if args.measured_ground_patch is not None:
         from srb.cli.commands.agent_snapshot_measured import MeasuredGroundPatch
         from srb.cli.commands.agent_snapshot_surface import validate_patch_footprints
 
@@ -451,7 +693,7 @@ def _collect(args: argparse.Namespace, config_path: Path, app) -> None:
             if parallel:
                 from srb.cli.commands.agent_snapshot_parallel import collect_parallel
 
-                collect_parallel(args, sys.argv[1:], staging)
+                collect_parallel(args, args.capture_argv, staging)
             else:
                 _run_collection(args, config_path, app, output=staging)
             _replace_capture(staging, output, args.calibration_path)
@@ -480,7 +722,37 @@ def _run_collection(
         if not physx_gpu:
             env_cfg.sim.use_fabric = False
         prepared_relief = None
-        if args.reference_surface and args.calibration and args.ground_relief_strength:
+        surface_detail = None
+        if args.terrain_cache is not None and args.surface_detail:
+            from srb.cli.commands.agent_snapshot_surface_cache import (
+                get_cached_lunar_surface,
+            )
+
+            spawn = env_cfg.scene.scenery.spawn
+            terrain_usd, surface_detail = get_cached_lunar_surface(
+                args.terrain_cache,
+                Path(spawn.usd_path),
+                reference_style=args.reference_surface or args.lunar_overview,
+                calibration=args.calibration,
+                measured_patch=args.measured_ground_patch,
+                ground_chip_density=args.ground_chip_density,
+                ground_band_chip_density=args.ground_band_chip_density,
+                ground_grain_strength=args.ground_grain_strength,
+                ground_relief_strength=args.ground_relief_strength
+                if args.reference_surface and args.calibration is not None
+                else 0.0,
+                prominent_craters=args.prominent_craters,
+            )
+            env_cfg.scene.scenery.spawn = spawn.replace(usd_path=str(terrain_usd))
+            # Keep the capture's relative texture paths usable independently of the cache.
+            if not args.preview:
+                shutil.copytree(
+                    terrain_usd.parent / "surface_detail", output / "surface_detail"
+                )
+            surface_detail["cached_terrain_usd"] = str(terrain_usd)
+        elif (
+            args.reference_surface and args.calibration and args.ground_relief_strength
+        ):
             from pxr import Usd, UsdGeom
 
             from srb.cli.commands.agent_snapshot_surface import (
@@ -501,6 +773,7 @@ def _run_collection(
                 calibration=args.calibration,
                 measured_patch=args.measured_ground_patch,
                 ground_relief_strength=args.ground_relief_strength,
+                prominent_craters=args.prominent_craters,
             )
             stage.GetRootLayer().Save()
             env_cfg.scene.scenery.spawn = spawn.replace(usd_path=str(terrain_path))
@@ -513,8 +786,16 @@ def _run_collection(
                 settings.set("/rtx/post/aa/op", 4)  # DLAA at the render resolution.
                 settings.set("/rtx-transient/dlssg/enabled", False)
             env.reset()
-            surface_detail = None
-            if args.surface_detail:
+            if (
+                surface_detail is not None
+                and surface_detail.get("sun_color_temperature_enabled") is False
+            ):
+                from srb.cli.commands.agent_snapshot_surface import (
+                    set_lunar_surface_daylight,
+                )
+
+                set_lunar_surface_daylight(env)
+            if args.surface_detail and surface_detail is None:
                 from srb.cli.commands.agent_snapshot_surface import (
                     apply_lunar_surface_detail,
                 )
@@ -526,6 +807,7 @@ def _run_collection(
                     calibration=args.calibration,
                     measured_patch=args.measured_ground_patch,
                     ground_chip_density=args.ground_chip_density,
+                    ground_band_chip_density=args.ground_band_chip_density,
                     ground_grain_strength=args.ground_grain_strength,
                     ground_relief_strength=args.ground_relief_strength,
                     prepared_relief=prepared_relief,
@@ -544,6 +826,8 @@ def _run_collection(
                     warmup=args.warmup,
                     export_skeleton=args.export_skeleton,
                     surface_detail=args.surface_detail,
+                    preview=args.preview,
+                    writer_threads=args.writer_threads,
                 )
             elif args.dynamic_frames is None:
                 collect_dog_pose_dataset(
@@ -561,6 +845,8 @@ def _run_collection(
                     apollo_dog_view=args.apollo_dog_view,
                     dog_camera_pitch_deg=args.dog_camera_pitch,
                     dog_camera_hfov_deg=args.dog_camera_hfov,
+                    preview=args.preview,
+                    writer_threads=args.writer_threads,
                 )
             else:
                 if args.groups > 1 and surface_detail is not None:
@@ -573,7 +859,7 @@ def _run_collection(
                             if key in surface_detail
                         },
                     }
-                for group_index in range(args.groups):
+                for group_index in range(1 if args.preview else args.groups):
                     group_output = (
                         output
                         if args.groups == 1
@@ -601,6 +887,8 @@ def _run_collection(
                         apollo_dog_view=args.apollo_dog_view,
                         dog_camera_pitch_deg=args.dog_camera_pitch,
                         dog_camera_hfov_deg=args.dog_camera_hfov,
+                        preview=args.preview,
+                        writer_threads=args.writer_threads,
                     )
         finally:
             env.close()
@@ -611,6 +899,8 @@ def _run_collection(
 
 def main() -> int:
     args = _parse_args()
+    if args.output is not None and not args.worker_frame_range:
+        print(f"[capture] Output directory: {args.output}", flush=True)
     config_path = Path(__file__).resolve().parent / "dog" / "stand.yaml"
     if args.parallel_gpus and len(args.parallel_gpus) > 1:
         _collect(args, config_path, None)
@@ -624,6 +914,10 @@ def main() -> int:
     from srb.core.app import AppLauncher
 
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    preview_output = None
+    if args.output is None:
+        preview_output = TemporaryDirectory(prefix="srb-dog-preview-")
+        args.output = Path(preview_output.name) / "scene"
     overrides = [
         f"hydra.run.dir={json.dumps(str(args.output), ensure_ascii=False)}",
         f"env.sim.device={args.device}",
@@ -639,7 +933,7 @@ def main() -> int:
         launcher_kwargs["multi_gpu"] = False
     plan = plan_agent_app_launch(
         env_id=_TASK,
-        headless=True,
+        headless=not args.preview,
         video_enable=False,
         hydra_args=overrides,
         kwargs=launcher_kwargs,
@@ -651,7 +945,7 @@ def main() -> int:
             # Kit normally uses a timestamp with one-second resolution for its log.
             # Pass a single argv entry so paths with spaces work as well.
             sys.argv.append(f"--/log/file={args.output.with_suffix('.kit.log')}")
-        launcher = AppLauncher(headless=True, **plan.kwargs)
+        launcher = AppLauncher(headless=not args.preview, **plan.kwargs)
         if args.worker_frame_range:
             sys.argv = [original_argv[0], *overrides]
         failed = invoke_hydra_entrypoint(
@@ -659,9 +953,13 @@ def main() -> int:
             label="[Dog pose dataset]",
         )
         status = int(failed)
+        if preview_output is not None:
+            preview_output.cleanup()
         launcher.app.close(exit_code=status)
     finally:
         sys.argv = original_argv
+        if preview_output is not None:
+            preview_output.cleanup()
     return status
 
 

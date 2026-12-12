@@ -1152,6 +1152,8 @@ def _capture_snapshot(
     dog_camera_pitch_deg: float = 0.0,
     dog_camera_hfov_deg: float = DOG_HORIZONTAL_FOV_DEG,
     frame_range: tuple[int, int] | None = None,
+    preview: bool = False,
+    writer_threads: int = 0,
 ) -> None:
     from contextlib import ExitStack
     from math import cos, sin, tau
@@ -1232,16 +1234,18 @@ def _capture_snapshot(
         reprojection.render_size if reprojection is not None else (width, height)
     )
     with ExitStack() as views:
-        fixed = views.enter_context(
-            snapshot_annotators(
-                sim_app,
-                prim_path,
-                render_resolution,
-                camera_params=export_pose
-                or export_skeleton
-                or reprojection is not None,
+        fixed = None
+        if not preview:
+            fixed = views.enter_context(
+                snapshot_annotators(
+                    sim_app,
+                    prim_path,
+                    render_resolution,
+                    camera_params=export_pose
+                    or export_skeleton
+                    or reprojection is not None,
+                )
             )
-        )
         dog = None
         if dog_view_directory is not None:
             dog_path = views.enter_context(
@@ -1253,18 +1257,26 @@ def _capture_snapshot(
                     horizontal_fov_deg=dog_camera_hfov_deg,
                 )
             )
-            dog = views.enter_context(
-                snapshot_annotators(
-                    sim_app,
-                    dog_path,
-                    (width * render_scale, height * render_scale),
-                    camera_params=True,
+            if not preview:
+                dog = views.enter_context(
+                    snapshot_annotators(
+                        sim_app,
+                        dog_path,
+                        (width * render_scale, height * render_scale),
+                        camera_params=True,
+                    )
                 )
-            )
+
+        writer = None
+        if writer_threads and not preview:
+            from srb.cli.commands.agent_snapshot_render import SnapshotWriter
+
+            writer = views.enter_context(SnapshotWriter(writer_threads))
 
         # Publish the final PhysX link transforms after no-render settling,
         # before freezing physics and letting the camera accumulate samples.
-        for index in range(render_start, stop):
+        frames = range(start, start + 1) if preview else range(render_start, stop)
+        for index in frames:
             if prepare_fixed_view_frame is not None:
                 prepare_fixed_view_frame(index)
             if index == start or prepare_fixed_view_frame is not None:
@@ -1280,6 +1292,24 @@ def _capture_snapshot(
                 view = Gf.Matrix4d()
                 view.SetLookAt(Gf.Vec3d(*view_eye), target, Gf.Vec3d(*up))
                 xf_op.Set(view.GetInverse())
+            if fixed is None:
+                from omni.kit.viewport.utility import get_active_viewport
+
+                from srb.utils import logging
+
+                viewport = get_active_viewport()
+                if viewport is None:
+                    raise RuntimeError(
+                        "The SRB preview requires an active Kit viewport."
+                    )
+                viewport.camera_path = prim_path
+                logging.info("SRB preview ready. Close the window to exit.")
+                try:
+                    while sim_app.is_running():
+                        update_app_without_physics(sim_app)
+                except KeyboardInterrupt:
+                    pass
+                return
             update_app_without_physics(sim_app, updates_per_frame)
             if index < start:
                 continue
@@ -1294,6 +1324,7 @@ def _capture_snapshot(
                 reprojection=reprojection,
                 export_pose=export_pose,
                 export_skeleton=export_skeleton,
+                writer=writer,
             )
             if dog is not None:
                 save_snapshot_view(
@@ -1302,6 +1333,7 @@ def _capture_snapshot(
                     dog,
                     export_pose=True,
                     resize=(width, height),
+                    writer=writer,
                 )
 
 

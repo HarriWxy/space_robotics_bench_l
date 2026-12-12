@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from functools import partial
 from math import ceil, radians, tan
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
+    from PIL.Image import Image
     from pxr import Usd
 
     from srb._typing import AnyEnv
@@ -17,6 +21,34 @@ if TYPE_CHECKING:
 
 
 DOG_HORIZONTAL_FOV_DEG = 90.0
+
+
+class SnapshotWriter:
+    """Overlap rendering and CPU frame export, limiting in-flight views per GPU."""
+
+    def __init__(self, workers: int) -> None:
+        self._limit = workers
+        self._pending: set[Future[None]] = set()
+        self._pool = ThreadPoolExecutor(workers, thread_name_prefix="snapshot-writer")
+
+    def __enter__(self) -> Self:
+        return self
+
+    def submit(self, write: Callable[[], None]) -> None:
+        if len(self._pending) >= self._limit:
+            done, self._pending = wait(self._pending, return_when=FIRST_COMPLETED)
+            for job in done:
+                job.result()
+        self._pending.add(self._pool.submit(write))
+
+    def __exit__(self, exc_type, _exc, _traceback) -> None:
+        try:
+            if exc_type is None:
+                for job in self._pending:
+                    job.result()
+        finally:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+            self._pending.clear()
 
 
 def snapshot_history_frames(warmup: int) -> int:
@@ -102,6 +134,7 @@ def save_snapshot_view(
     calibration: SnapshotCalibration | None = None,
     reprojection: SnapshotReprojection | None = None,
     resize: tuple[int, int] | None = None,
+    writer: SnapshotWriter | None = None,
 ) -> None:
     """Read one frozen render and its optical parameters without advancing Kit."""
     import numpy as np
@@ -111,7 +144,6 @@ def save_snapshot_view(
         snapshot_camera_calibration,
         snapshot_pose_json,
     )
-    from srb.utils import logging
 
     rgb_annot, camera_annot = annotators
     frame = rgb_annot.get_data()
@@ -120,7 +152,8 @@ def save_snapshot_view(
             "RGB annotator returned no data — snapshot capture needs "
             "--enable_cameras (camera rendering active)."
         )
-    rgb = np.asarray(frame)
+    source = np.asarray(frame)
+    rgb = source
     if rgb.ndim == 3 and rgb.shape[-1] >= 3:
         rgb = rgb[..., :3]
     if camera_annot is not None:
@@ -135,14 +168,25 @@ def save_snapshot_view(
             rgb = reprojection.remap(rgb, intrinsics)
             intrinsics = calibration.intrinsics
 
-    image = Image.fromarray(rgb.astype("uint8", copy=False))
-    if resize is not None and image.size != resize:
+    # Replicator may reuse a CPU buffer on the next Kit update. Converting a
+    # packed RGBA buffer directly also avoids copying its strided RGB slice.
+    detach = writer is not None and np.shares_memory(source, rgb)
+    if detach and source.ndim == 3 and source.shape[-1] == 4:
+        image = Image.fromarray(source.astype("uint8", copy=False)).convert("RGB")
+    else:
+        image = Image.fromarray(rgb.astype("uint8", copy=False))
+        if detach:
+            image = image.copy()
+    width, height = resize or image.size
+    if image.size != (width, height):
         # Pinhole K uses the image corner as its origin, so the pixel scale
         # applies to the whole row (including the principal point).
         if camera_annot is not None:
-            intrinsics[0, :] *= resize[0] / image.width
-            intrinsics[1, :] *= resize[1] / image.height
-        image = image.resize(resize, Image.Resampling.LANCZOS)
+            intrinsics = intrinsics.copy()
+            intrinsics[0, :] *= width / image.width
+            intrinsics[1, :] *= height / image.height
+        if export_skeleton:
+            image = image.resize((width, height), Image.Resampling.LANCZOS)
 
     distortion = calibration.distortion_coefficients if calibration else None
     pose = None
@@ -151,7 +195,7 @@ def save_snapshot_view(
         pose = snapshot_pose_json(
             scene,
             output.name,
-            (image.height, image.width),
+            (height, width),
             camera_from_world,
             intrinsics,
             distortion=distortion,
@@ -163,6 +207,26 @@ def save_snapshot_view(
             image, scene, camera_from_world, intrinsics, distortion=distortion
         )
 
+    write = partial(_write_snapshot_files, output, image, pose, skeleton, resize)
+    if writer is None:
+        write()
+    else:
+        writer.submit(write)
+
+
+def _write_snapshot_files(
+    output: Path,
+    image: Image,
+    pose: str | None,
+    skeleton: Image | None,
+    resize: tuple[int, int] | None,
+) -> None:
+    from PIL.Image import Resampling
+
+    from srb.utils import logging
+
+    if resize is not None and image.size != resize:
+        image = image.resize(resize, Resampling.LANCZOS)
     output.parent.mkdir(parents=True, exist_ok=True)
     image.save(output)
     logging.info(f"Saved snapshot ({image.width}x{image.height}) to {output}")

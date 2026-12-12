@@ -8,7 +8,13 @@ import numpy as np
 # and exposed fraction. Zero exposure leaves a gap between patches of rubble.
 _SECTIONS = np.array(
     [
-        (-13.0, -2.0, 0.40, 0.00),
+        (-22.0, -4.7, 0.70, 0.00),
+        (-20.1, -4.0, 1.30, 0.88),
+        (-18.6, -3.4, 1.05, 0.60),
+        (-17.2, -3.2, 0.55, 0.06),
+        (-15.4, -3.4, 1.45, 1.00),
+        (-13.5, -2.6, 1.10, 0.86),
+        (-12.0, -2.1, 0.65, 0.20),
         (-10.5, -2.3, 0.75, 0.65),
         (-8.6, -2.8, 0.90, 0.95),
         (-7.1, -3.1, 0.45, 0.04),
@@ -21,6 +27,11 @@ _SECTIONS = np.array(
     ],
     dtype=np.float32,
 )
+
+# Conservative bounds for the noisy belt and its apron. The atlas mask and
+# mesh scatter use the same limits, even when the centreline is edited.
+GRAVEL_MIN_XY = (np.min(_SECTIONS[:, 1] - 4 * _SECTIONS[:, 2]), _SECTIONS[0, 0])
+GRAVEL_MAX_XY = (np.max(_SECTIONS[:, 1] + 4 * _SECTIONS[:, 2]), _SECTIONS[-1, 0])
 
 _NOISE = np.random.default_rng(17).uniform(-1, 1, (64, 64)).astype(np.float32)
 
@@ -48,10 +59,10 @@ def gravel_band_weight(x: float | np.ndarray, y: float | np.ndarray):
     # Evaluate the fine field only on the part of the terrain atlas containing
     # the deposit. Scalar rock queries and 2D atlas queries use the same field.
     active = (
-        (y >= along_y[0])
-        & (y <= along_y[-1])
-        & (x >= np.min(centre_x - 4.0 * half_width))
-        & (x <= np.max(centre_x + 4.0 * half_width))
+        (y >= GRAVEL_MIN_XY[1])
+        & (y <= GRAVEL_MAX_XY[1])
+        & (x >= GRAVEL_MIN_XY[0])
+        & (x <= GRAVEL_MAX_XY[0])
     )
     weight = np.zeros(x.shape, dtype=np.float32)
     x, y = x[active], y[active]

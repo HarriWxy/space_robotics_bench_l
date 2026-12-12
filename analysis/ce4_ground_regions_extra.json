@@ -1,0 +1,30 @@
+{
+  "front_granular": {
+    "origin_px": [1630, 280],
+    "side_px": 430,
+    "center_xy_m": [0.60, -10.70],
+    "soil_rgb_gain": [1.0, 1.0, 1.0],
+    "exposed_rgb_gain": [1.0, 1.0, 1.0]
+  },
+  "left_fines": {
+    "origin_px": [1080, 630],
+    "side_px": 448,
+    "center_xy_m": [2.95, -11.15],
+    "soil_rgb_gain": [1.0, 1.0, 1.0],
+    "exposed_rgb_gain": [1.0, 1.0, 1.0]
+  },
+  "right_grit": {
+    "origin_px": [2570, 1720],
+    "side_px": 430,
+    "center_xy_m": [-1.70, -11.42],
+    "soil_rgb_gain": [1.0, 1.0, 1.0],
+    "exposed_rgb_gain": [1.0, 1.0, 1.0]
+  },
+  "far_pebbles": {
+    "origin_px": [1065, 2690],
+    "side_px": 430,
+    "center_xy_m": [1.17, -13.56],
+    "soil_rgb_gain": [1.0, 1.0, 1.0],
+    "exposed_rgb_gain": [1.0, 1.0, 1.0]
+  }
+}

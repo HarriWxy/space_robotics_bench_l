@@ -138,6 +138,8 @@ def _capture_fixed_dataset(
     dog_camera_hfov_deg: float,
     sequence_metadata: dict | None = None,
     frame_range: tuple[int, int] | None = None,
+    preview: bool = False,
+    writer_threads: int = 0,
 ) -> None:
     from srb.cli.commands.agent_runtime import _capture_snapshot
     from srb.cli.commands.agent_snapshot_rocks import dataset_rocks
@@ -169,7 +171,12 @@ def _capture_fixed_dataset(
             dog_camera_pitch_deg=dog_camera_pitch_deg,
             dog_camera_hfov_deg=dog_camera_hfov_deg,
             frame_range=frame_range,
+            preview=preview,
+            writer_threads=writer_threads,
         )
+
+    if preview:
+        return
 
     for sample in samples:
         with (output / sample["pose"]).open(encoding="utf-8") as handle:
@@ -232,6 +239,8 @@ def collect_dog_pose_dataset(
     apollo_dog_view: bool = False,
     dog_camera_pitch_deg: float = 0.0,
     dog_camera_hfov_deg: float = DOG_HORIZONTAL_FOV_DEG,
+    preview: bool = False,
+    writer_threads: int = 0,
 ) -> None:
     """Capture an image and pose with an optional skeleton per placement and light."""
     import torch
@@ -318,6 +327,8 @@ def collect_dog_pose_dataset(
         apollo_dog_view=apollo_dog_view,
         dog_camera_pitch_deg=dog_camera_pitch_deg,
         dog_camera_hfov_deg=dog_camera_hfov_deg,
+        preview=preview,
+        writer_threads=writer_threads,
     )
 
 
@@ -340,18 +351,17 @@ def collect_dog_pose_sequence(
     dog_camera_pitch_deg: float = 0.0,
     dog_camera_hfov_deg: float = DOG_HORIZONTAL_FOV_DEG,
     frame_range: tuple[int, int] | None = None,
+    preview: bool = False,
+    writer_threads: int = 0,
 ) -> None:
     """Render a full motion sequence or a half-open range of its global frame indices."""
     import torch
 
-    from srb.cli.commands.agent_snapshot_gait import (
-        dog_geometry,
-        scripted_joint_positions,
-    )
+    from srb.cli.commands.agent_snapshot_gait import dog_geometry, scripted_pose
     from srb.utils.math import rpy_to_quat
 
     robot = env.unwrapped.scene["robot"]
-    walking_height = dog_geometry(robot.cfg.spawn.usd_path).walking_height
+    geometry = dog_geometry(robot.cfg.spawn.usd_path)
     terrain_path = _configure_fixed_camera(env)
     set_sunlight = _sunlight_setter(env)
     rest_joints = robot.data.default_joint_pos.torch
@@ -395,15 +405,18 @@ def collect_dog_pose_sequence(
         vx = turn_rate * (-x_radius * sin(angle) + 0.24 * cos(sway_angle))
         vy = turn_rate * (y_radius * cos(angle) - 0.24 * sin(sway_angle))
         yaw = atan2(vy, vx)
-        root_z = ground_height(x, y) + walking_height
-        root_pose = rest_joints.new_tensor(
-            [[x, y, root_z, *rpy_to_quat(0.0, 0.0, yaw, deg=False)]]
-        )
         # Both the body and the gait run on motion time. Keeping stride length
         # in that same time base avoids extra sliding during stance.
-        joint_position = scripted_joint_positions(
-            robot, (x, y), root_z, yaw, hypot(vx, vy), motion_time_s, ground_height
+        root_z, roll, pitch, angles = scripted_pose(
+            geometry, (x, y), yaw, hypot(vx, vy), motion_time_s, ground_height
         )
+        root_pose = rest_joints.new_tensor(
+            [[x, y, root_z, *rpy_to_quat(roll, pitch, yaw, deg=False)]]
+        )
+        limits = robot.data.joint_pos_limits.torch[0:1]
+        joint_position = rest_joints.new_tensor(
+            [[angles[name] for name in robot.joint_names]]
+        ).clamp(min=limits[..., 0], max=limits[..., 1])
         robot.write_root_pose_to_sim_index(root_pose=root_pose)
         robot.write_root_velocity_to_sim_index(root_velocity=root_velocity)
         robot.write_joint_state_to_sim_index(
@@ -411,9 +424,9 @@ def collect_dog_pose_sequence(
         )
 
         # The sun sweeps faster than real lunar time for visual variation.
-        azimuth = (light_azimuth + 36.0 * time_s) % 360.0
-        elevation = 42.0 + 20.0 * sin(0.83 * time_s + light_phase)
-        intensity = 1080.0 + 280.0 * cos(1.1 * time_s + light_phase)
+        azimuth = (light_azimuth + 3.60 * time_s) % 360.0
+        elevation = 42.0 + 20.0 * sin(0.083 * time_s + light_phase)
+        intensity = 1080.0 + 280.0 * cos(0.11 * time_s + light_phase)
         set_sunlight(azimuth, elevation, intensity)
         if frame_range is not None and index < frame_range[0]:
             return
@@ -451,6 +464,8 @@ def collect_dog_pose_sequence(
         dog_camera_pitch_deg=dog_camera_pitch_deg,
         dog_camera_hfov_deg=dog_camera_hfov_deg,
         frame_range=frame_range,
+        preview=preview,
+        writer_threads=writer_threads,
         sequence_metadata={
             "fps": fps,
             "seed": seed,

@@ -22,6 +22,8 @@ def capture_lunar_overview(
     warmup: int,
     export_skeleton: bool,
     surface_detail: bool = False,
+    preview: bool = False,
+    writer_threads: int = 0,
 ) -> None:
     """Capture a wide render from a dedicated virtual camera."""
     import omni.usd
@@ -110,6 +112,8 @@ def capture_lunar_overview(
         warmup=warmup,
         export_pose=True,
         export_skeleton=export_skeleton,
+        preview=preview,
+        writer_threads=writer_threads,
     )
 
 

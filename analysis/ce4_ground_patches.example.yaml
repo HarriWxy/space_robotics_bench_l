@@ -1,0 +1,13 @@
+# 复制到 dog/ground_patches.yaml 后，带 --calibration 和 --reference-surface 的采集或预览会自动使用此清单。
+# 相对路径以本 YAML 所在目录为准。每行一块，行首加 # 可暂时停用，全部停用可写 patches: []。
+# 修改 ce4_ground_regions*.json 的裁剪范围、坐标或调色后，请先重新生成对应 NPZ。
+patches:
+  # 原有三块
+  - ../logs/dog_pose/ce4_regions/fine_soil/patch_color.npz
+  - ../logs/dog_pose/ce4_regions/crater_rim/patch_color.npz
+  - ../logs/dog_pose/ce4_regions/debris/patch_color.npz
+  # 机器狗前方四块
+  - ../logs/dog_pose/ce4_regions_extra/front_granular/patch_color.npz
+  - ../logs/dog_pose/ce4_regions_extra/left_fines/patch_color.npz
+  - ../logs/dog_pose/ce4_regions_extra/right_grit/patch_color.npz
+  - ../logs/dog_pose/ce4_regions_extra/far_pebbles/patch_color.npz

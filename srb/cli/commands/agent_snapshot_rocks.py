@@ -12,10 +12,10 @@ if TYPE_CHECKING:
     from pxr import Usd, UsdGeom, UsdShade
 
 
-_BAND_ROCK_COUNT = 140
-_PLAIN_ROCK_COUNT = 35
-_FRAGMENT_WIDTH_M = (0.03, 0.21)
-_SLAB_WIDTH_M = (0.26, 0.48)
+_BAND_ROCK_COUNT = 205
+_PLAIN_ROCK_COUNT = 12
+_FRAGMENT_WIDTH_M = (0.03, 0.28)
+_SLAB_WIDTH_M = (0.40, 0.95)
 _SCAN_SCALE = (0.48, 0.48, 0.48)
 _DUST_BIAS = (0.149, 0.145, 0.137)
 
@@ -24,14 +24,18 @@ def _dataset_rock_sites(seed: int) -> tuple[list[tuple[float, float]], list[floa
     """Sample rock centres and widths against the same world-space mask as the soil."""
     import numpy as np
 
-    from srb.cli.commands.agent_snapshot_gravel import gravel_band_weight
+    from srb.cli.commands.agent_snapshot_gravel import (
+        GRAVEL_MAX_XY,
+        GRAVEL_MIN_XY,
+        gravel_band_weight,
+    )
 
     rng = np.random.default_rng(seed)
     positions: list[tuple[float, float]] = []
     widths: list[float] = []
     # Place the largest exposures first. Their neighbourhoods retain more
     # broken fragments than the gaps between them.
-    slab_count = (_BAND_ROCK_COUNT + 12) // 25
+    slab_count = (_BAND_ROCK_COUNT + 8) // 17
     slabs: list[tuple[float, float, float]] = []
     for region, count in (
         ("slab", slab_count),
@@ -42,7 +46,11 @@ def _dataset_rock_sites(seed: int) -> tuple[list[tuple[float, float]], list[floa
             continue
         # Draw a pool of candidates so the texture mask is evaluated in one pass.
         # The finite pool also bounds work if the band is moved outside the window.
-        candidates = rng.uniform((-6.0, -12.0), (6.0, 0.2), size=(count * 128, 2))
+        candidates = rng.uniform(
+            GRAVEL_MIN_XY,
+            (max(6.0, GRAVEL_MAX_XY[0]), GRAVEL_MAX_XY[1]),
+            size=(count * 128, 2),
+        )
         exposure = gravel_band_weight(candidates[:, 0], candidates[:, 1])
         if region == "slab":
             weights = exposure**2
@@ -158,6 +166,7 @@ def dataset_rocks(
                 "seed": 17,
                 "width_range_m": [_FRAGMENT_WIDTH_M[0], _SLAB_WIDTH_M[1]],
                 "slab_width_range_m": list(_SLAB_WIDTH_M),
+                "slab_buried_fraction_range": [0.57, 0.75],
                 "placement": "gravel_band",
                 "requested_band_instances": _BAND_ROCK_COUNT,
                 "requested_plain_instances": _PLAIN_ROCK_COUNT,
@@ -278,6 +287,7 @@ def _author_rocks(
             continue
         variant_path, bounds = rng.choice(variants)
         size = bounds.GetSize()
+        slab = False
         if widths is None:
             width_m = (
                 width_range[0] + (width_range[1] - width_range[0]) * rng.random() ** 3
@@ -297,7 +307,8 @@ def _author_rocks(
             scale = width_m / max(size[0], horizontal)
             z_scale = scale * rng.uniform(0.48, 0.85)
             burial = rng.uniform(0.40, 0.74)
-            if width_m >= _SLAB_WIDTH_M[0]:
+            slab = width_m >= _SLAB_WIDTH_M[0]
+            if slab:
                 burial = rng.uniform(0.57, 0.75)
                 z_scale *= 0.72
             z = (
@@ -307,8 +318,29 @@ def _author_rocks(
 
         rock = UsdGeom.Xform.Define(stage, group.GetPath().AppendChild(f"rock_{index}"))
         rock.AddTranslateOp().Set(Gf.Vec3d(x, y, z))
-        rock.AddRotateZOp().Set(rng.uniform(0.0, 360.0))
-        rock.AddScaleOp().Set(Gf.Vec3f(scale, scale, z_scale))
+        yaw = rng.uniform(0.0, 360.0)
+        x_scale = y_scale = scale
+        if slab:
+            # Larger faces follow the local ground and share a broad strike
+            # along the outcrop. Their short axes and exposure vary by scan.
+            radius = width_m / 2
+            dx = _terrain_height(terrain_path, x + radius, y) - _terrain_height(
+                terrain_path, x - radius, y
+            )
+            dy = _terrain_height(terrain_path, x, y + radius) - _terrain_height(
+                terrain_path, x, y - radius
+            )
+            normal = Gf.Vec3d(-dx, -dy, width_m).GetNormalized()
+            tilt = Gf.Rotation(Gf.Vec3d.ZAxis(), normal)
+            rock.AddOrientOp(UsdGeom.XformOp.PrecisionDouble).Set(tilt.GetQuat())
+            yaw = 78.0 + rng.uniform(-28.0, 28.0) + 180.0 * rng.randrange(2)
+            if size[0] >= horizontal:
+                y_scale *= rng.uniform(0.56, 0.84)
+            else:
+                x_scale *= rng.uniform(0.56, 0.84)
+                yaw -= 90
+        rock.AddRotateZOp().Set(yaw)
+        rock.AddScaleOp().Set(Gf.Vec3f(x_scale, y_scale, z_scale))
         if widths is not None:
             rock.AddRotateXOp().Set(float(turn * 90))
             rock.AddTranslateOp(opSuffix="scanCenter").Set(-bounds.GetMidpoint())

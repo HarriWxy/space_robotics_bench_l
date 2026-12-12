@@ -58,7 +58,7 @@ def add_embedded_fragments(
 
     rows, cols = relief.shape
     # Thin a uniform field, in fragments per square metre, using the exposure mask.
-    plain_density, exposed_density = 1.5, 55.0
+    plain_density, exposed_density = 0.35, 55.0
     count = round(rows * cols * texel_size_m**2 * exposed_density)
     y, x = rng.integers(rows, size=count), rng.integers(cols, size=count)
     weight = np.clip(exposure[y, x], 0, 1)
