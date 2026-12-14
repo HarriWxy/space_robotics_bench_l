@@ -92,6 +92,12 @@ def test_workers_keep_parent_preset_after_file_changes(tmp_path, parse_cli):
     config.write_text(
         "calibration: camera.json\noutput: runs\nparallel_gpus: [0, 1]\n"
         "dynamic_frames: 10\nseed: 17\n"
+        "scene:\n  ground:\n    layers: [[0.8, 0.052, 0.012]]\n"
+        "    mid_detail_strength: 0.7\n    material_blend_m: 5.5\n"
+        "    patch_blend_m: 0.6\n"
+        "    mid_relief_strength: 0.65\n    mid_rock_density: 0.035\n"
+        "    chips: {seed: 1234}\n  rocks: {plain_count: 42}\n"
+        "  sun: {fixed: true, azimuth_deg: 24, intensity: 1500}\n"
     )
     parent = parse_cli("--config", str(config), "--dynamic-frames", "4")
     config.write_text("seed: 99")
@@ -106,6 +112,15 @@ def test_workers_keep_parent_preset_after_file_changes(tmp_path, parse_cli):
         str(tmp_path / "shard"),
     )
     assert worker.seed == 17 and worker.dynamic_frames == 4
+    assert worker.scene.ground.layers == ((0.8, 0.052, 0.012),)
+    assert worker.scene.ground.mid_detail_strength == 0.7
+    assert worker.scene.ground.mid_relief_strength == 0.65
+    assert worker.scene.ground.mid_rock_density == 0.035
+    assert worker.scene.ground.material_blend_m == 5.5
+    assert worker.scene.ground.patch_blend_m == 0.6
+    assert worker.scene.ground.chips.seed == 1234
+    assert worker.scene.rocks.plain_count == 42
+    assert worker.scene.sun.sample(123, 30, 0.8) == (24, 42, 1500)
     assert worker.device == "cuda:1" and worker.parallel_gpus is None
     assert worker.output == tmp_path / "shard"
 
@@ -118,6 +133,17 @@ def test_workers_keep_parent_preset_after_file_changes(tmp_path, parse_cli):
         ("start_xy: [0, --overwrite]", "start_xy"),
         ("fps: -1", "--fps"),
         ("overwrite: true", "overwrite"),
+        ("scene: {ground: {seed: true}}", "ground.seed"),
+        ("scene: {ground: {mid_detail_strength: 1.1}}", "ground.mid_detail_strength"),
+        ("scene: {ground: {mid_relief_strength: 1.1}}", "ground.mid_relief_strength"),
+        ("scene: {ground: {mid_rock_density: -0.1}}", "ground.mid_rock_density"),
+        ("scene: {ground: {patch_blend_m: -0.1}}", "ground.patch_blend_m"),
+        ("scene: {ground: {material_blend_m: 0}}", "ground.material_blend_m"),
+        ("scene: {ground: {material_blend_m: 24}}", "ground.material_blend_m"),
+        ("scene: {ground: {layers: [[0, 0.2, 0.1]]}}", "ground.layers"),
+        ("scene: {ground: {materials: {ground_gray: [1, 0.2]}}}", "ground_gray"),
+        ("scene: {sun: {elevation_deg: 85}}", "elevation_deg"),
+        ("scene: {rocks: {fragment_width_m: [0.2, 0.5]}}", "fragment_width_m"),
     ],
 )
 def test_invalid_preset_stops_before_launch(
@@ -143,6 +169,44 @@ def test_auto_patches_apply_in_config_order_only_on_reference_surface(capture):
     assert parse("--preview", "--reference-surface").measured_ground_patch is None
 
 
+def test_palette_override_survives_worker_launch_and_leaves_npz_intact(
+    capture, tmp_path, parse_cli
+):
+    config, parse = capture
+    config.write_text(
+        "patches:\n  - path: ../fine.npz\n    soil_rgb_gain: [0.9, 0.99, 1.1]\n"
+        "  - ../coarse.npz\n"
+    )
+    parent = parse(
+        "--output",
+        str(tmp_path / "parent"),
+        "--reference-surface",
+        "--ground-patch-config",
+        str(config),
+        "--dynamic-frames",
+        "4",
+    )
+    # A later user's changes must not silently alter a GPU worker's palette.
+    config.write_text("patches: []")
+    snapshot = tmp_path / "snapshot.yaml"
+    argv = _worker_options(
+        parent.capture_argv, patch_manifest=snapshot, patch_inputs=parent.patch_inputs
+    )
+    worker = parse_cli(
+        *argv, "--output", str(tmp_path / "worker"), "--worker-frame-range", "2", "4"
+    )
+    fine, coarse = worker.measured_ground_patch
+    assert fine.soil_rgb_gain == (0.9, 0.99, 1.1)
+    assert fine.exposed_rgb_gain == coarse.soil_rgb_gain == (1, 1, 1)
+    manual = parse(
+        "--preview",
+        "--reference-surface",
+        "--measured-ground-patch",
+        str(tmp_path / "fine.npz"),
+    )
+    assert manual.measured_ground_patch.soil_rgb_gain == (1, 1, 1)
+
+
 def test_explicit_selection_bypasses_broken_default(capture, tmp_path):
     config, parse = capture
     config.write_text("patches: [missing.npz]")
@@ -166,12 +230,62 @@ def test_explicit_selection_bypasses_broken_default(capture, tmp_path):
     )
 
 
+def test_empty_worker_selection_cannot_reactivate_local_manifest(
+    capture, tmp_path, parse_cli
+):
+    config, parse = capture
+    parent = parse(
+        "--reference-surface",
+        "--no-measured-ground",
+        "--check-config",
+    )
+    config.write_text("patches: [../fine.npz]")
+    argv = _worker_options(
+        parent.capture_argv,
+        patch_manifest=tmp_path / "frozen.yaml",
+        patch_inputs=parent.patch_inputs,
+    )
+    worker = parse_cli(*argv)
+    assert not worker.patch_inputs and worker.measured_ground_patch is None
+
+
+def test_check_config_lists_effective_optional_inputs_without_capture(
+    capture, capsys, monkeypatch, tmp_path
+):
+    import yaml
+
+    from srb.cli.commands import agent_snapshot_gltf
+
+    monkeypatch.setattr(
+        agent_snapshot_gltf, "discover_ground_materials", lambda **_: ()
+    )
+    config, parse = capture
+    config.write_text("patches: [../fine.npz]")
+    preset = tmp_path / "inspect.yaml"
+    preset.write_text(
+        "calibration: camera.json\nreference_surface: true\noutput: unused\n"
+    )
+    args = parse("--config", str(preset), "--check-config")
+    collector._print_config(args)
+    result = yaml.safe_load(capsys.readouterr().out)
+    assert result["patch_count"] == 1
+    assert result["patches"][0]["path"] == str(tmp_path / "fine.npz")
+    assert result["ground_patch_config"] == str(config)
+    assert result["enabled_materials"] == []
+    assert result["missing_materials"] == ["ground_grey", "rocks_ground_09"]
+    assert not (tmp_path / "unused").exists()
+
+
 @pytest.mark.parametrize(
     ("data", "message"),
     [
         ("patches: ../fine.npz", "patches"),
         ("patches: [../fine.npz, missing.npz]", "missing.npz"),
         ("patches: [../fine.npz, ../fine.npz]", "overlap"),
+        (
+            "patches: [{path: ../fine.npz, exposed_rgb_gain: [0.9, -0.1, 1]}]",
+            "exposed_rgb_gain",
+        ),
     ],
 )
 def test_bad_patch_selection_fails_before_capture(capture, capsys, data, message):

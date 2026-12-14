@@ -15,6 +15,12 @@ from filelock import FileLock
 
 from srb.cli.commands import agent_snapshot_surface as surface
 from srb.cli.commands.agent_snapshot_chips import _SCAN_IDS, DEFAULT_CHIPS_PER_M2
+from srb.cli.commands.agent_snapshot_dom import apollo17_orthophotos
+from srb.cli.commands.agent_snapshot_settings import (
+    DEFAULT_SCENE,
+    GroundSettings,
+    StationSettings,
+)
 from srb.utils.publication import (
     GenerationPublication,
     PublicationError,
@@ -51,16 +57,17 @@ def _surface_key(source_usd: Path, options: dict, close_up: bool) -> str:
     paths.update(Path(asset) for asset in assets)
     module_dir = Path(__file__).resolve().parent
     paths.add(module_dir / "agent_snapshot_surface.py")
-    camera_geometry = None
+    options = options.copy()
+    ground = options.pop("ground")
+    station = options.pop("station")
     if close_up:
-        from srb.cli.commands.agent_snapshot_dataset import (
-            _CAMERA_HEIGHT_M,
-            _CAMERA_LOOK_Y_M,
-        )
         from srb.cli.commands.agent_snapshot_gltf import discover_ground_materials
         from srb.utils.path import SRB_ASSETS_DIR_SRB_OBJECT
 
-        camera_geometry = (_CAMERA_HEIGHT_M, _CAMERA_LOOK_Y_M)
+        # Motion, sunlight, lander setback and the larger, session-layer rocks
+        # do not affect the USD. Only the fixed camera determines atlas coverage.
+        options["fixed_camera_geometry"] = (station.height_m, station.look_y_m)
+        options["ground"] = ground.model_dump(mode="json")
         paths.update(
             module_dir / filename
             for filename in (
@@ -70,13 +77,21 @@ def _surface_key(source_usd: Path, options: dict, close_up: bool) -> str:
                 "agent_snapshot_gravel.py",
                 "agent_snapshot_ground_mesh.py",
                 "agent_snapshot_measured.py",
+                "agent_snapshot_regolith.py",
                 "agent_snapshot_rocks.py",
                 "LunarRegolith.mdl",
                 "LunarRegolithGround.mdl",
             )
         )
-        for material in discover_ground_materials():
+        for material in discover_ground_materials(settings=ground.materials):
             paths.update(material.source_paths)
+        if ground.apollo17_dom_strength and (images := apollo17_orthophotos()):
+            import rasterio
+
+            paths.update(images)
+            paths.add(source_usd.with_name("meta.json"))
+            paths.add(module_dir / "agent_snapshot_dom.py")
+            options["rasterio_version"] = rasterio.__version__
         # The embedded atlas fragments also use the scans at zero instance density.
         paths.update(
             SRB_ASSETS_DIR_SRB_OBJECT / "rock" / f"apollo_sample{sample_id}.usdz"
@@ -87,7 +102,6 @@ def _surface_key(source_usd: Path, options: dict, close_up: bool) -> str:
         "source": str(source_usd),
         "files": {str(path): sha256_file(path) for path in paths},
         "options": options,
-        "fixed_camera_geometry": camera_geometry,
         "versions": (
             Usd.GetVersion(),
             np.__version__,
@@ -117,6 +131,8 @@ def get_cached_lunar_surface(
     ground_grain_strength: float = 1.0,
     ground_relief_strength: float = 1.0,
     prominent_craters: bool = False,
+    ground: GroundSettings = DEFAULT_SCENE.ground,
+    station: StationSettings = DEFAULT_SCENE.station,
 ) -> tuple[Path, dict]:
     """Return the published terrain and its original capture metadata."""
     started = monotonic()
@@ -130,6 +146,8 @@ def get_cached_lunar_surface(
         "ground_grain_strength": float(ground_grain_strength),
         "ground_relief_strength": float(ground_relief_strength),
         "prominent_craters": prominent_craters,
+        "ground": ground,
+        "station": station,
     }
     close_up = reference_style and calibration is not None
     key = _surface_key(source_usd, options, close_up)
@@ -137,6 +155,12 @@ def get_cached_lunar_surface(
     textures = ["albedo", "normal"]
     if close_up:
         textures.extend(("roughness", "detail_grain", "detail_normal", "mdl_ao"))
+        if ground.distant_detail_strength or (
+            ground.apollo17_dom_strength and apollo17_orthophotos()
+        ):
+            textures.append("distant_albedo")
+        if ground.distant_detail_strength:
+            textures.append("distant_normal")
     required = [
         "terrain.usdc",
         "surface.json",

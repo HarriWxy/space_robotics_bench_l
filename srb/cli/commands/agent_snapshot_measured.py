@@ -8,6 +8,8 @@ from zipfile import BadZipFile, is_zipfile
 
 import numpy as np
 
+from srb.cli.commands.agent_snapshot_gravel import soil_exposure
+
 
 @dataclass
 class _PatchTint:
@@ -29,6 +31,29 @@ class _PatchTint:
 
 
 _NEUTRAL_RGB = (1.0, 1.0, 1.0)
+
+
+def _material_weight(
+    x: np.ndarray,
+    y: np.ndarray,
+    bounds: np.ndarray,
+    width_m: float,
+    seed: int,
+) -> np.ndarray:
+    """Round the optical footprint without moving any measured texels."""
+    (xmin, ymin), (xmax, ymax) = bounds
+    short_side = min(xmax - xmin, ymax - ymin)
+    # Limit the feather to retain a fully measured core even on small samples.
+    width = min(width_m, 0.36 * short_side)
+    radius = min(1.25 * width, 0.45 * short_side)
+    dx = np.maximum(radius - np.minimum(x - xmin, xmax - x), 0)
+    dy = np.maximum(radius - np.minimum(y - ymin, ymax - y), 0)
+    distance = radius - np.hypot(dx[None, :], dy[:, None])
+    t = np.clip(distance / width, 0, 1).astype(np.float32)
+    # Vary the transition in world space. The two endpoints stay fixed.
+    cover = soil_exposure(1.8 * x[None, :], 1.8 * y[:, None], seed)
+    t += 0.75 * (1 - 2 * cover) * t * (1 - t)
+    return t * t * (3 - 2 * t)
 
 
 @dataclass
@@ -172,6 +197,8 @@ class MeasuredGroundPatch:
         north: float,
         spacing: float,
         relief: np.ndarray | None = None,
+        patch_blend_m: float = 0.0,
+        seed: int = 17,
     ) -> _PatchTint | None:
         """Replace local material detail once, sampling at atlas texel centres."""
         import cv2
@@ -248,12 +275,31 @@ class MeasuredGroundPatch:
             # grade and feather metric height residuals into the surrounding bed.
             target_height = base(relief) + sample(height) - float(np.median(height))
             relief[roi] += fade * (target_height - relief[roi])
+
+        weight = fade
+        if patch_blend_m:
+            weight = _material_weight(x, y, self.bounds, patch_blend_m, seed)
+            # Linear mixing halves the variance of independent grains at the
+            # midpoint. Use square-root weights for just the fine residuals.
+            extra_bed = np.sqrt(1 - weight) - (1 - weight)
+            extra_patch = np.sqrt(weight) - weight
+            grain_sigma = min(0.032, 0.05 * extents.min()) / spacing
+
+        def mix_detail(field: np.ndarray, target: np.ndarray) -> None:
+            bed = field[roi]
+            change = weight * (target - bed)
+            if patch_blend_m:
+                fine_bed = bed - cv2.GaussianBlur(bed, (0, 0), grain_sigma)
+                fine_patch = target - cv2.GaussianBlur(target, (0, 0), grain_sigma)
+                change += extra_bed * fine_bed + extra_patch * fine_patch
+            bed += change
+
         for axis, (slope, extent) in enumerate(zip(slopes, extents[::-1], strict=True)):
             target = base(slope)
             if height.shape[axis] > 1:
                 step_m = extent / height.shape[axis]
                 target += sample(np.gradient(height, step_m, axis=axis))
-            slope[roi] += fade * (target - slope[roi])
+            mix_detail(slope, target)
         # The atlas uses sRGB code values. A reflectance ratio multiplies
         # linear light; 1.0 preserves the background tone at unit strength.
         gray = base(brightness) / 255.0
@@ -265,8 +311,10 @@ class MeasuredGroundPatch:
             gray = np.where(
                 linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1 / 2.4) - 0.055
             )
-        brightness[roi] += fade * (255.0 * gray - brightness[roi])
-        roughness[roi] = np.rint((1 - fade) * roughness[roi] + fade * base(roughness))
+        mix_detail(brightness, 255.0 * gray)
+        roughness[roi] = np.rint(
+            (1 - weight) * roughness[roi] + weight * base(roughness)
+        )
 
         if self.soil_rgb_gain == _NEUTRAL_RGB and self.exposed_rgb_gain == _NEUTRAL_RGB:
             return None
@@ -291,4 +339,12 @@ class MeasuredGroundPatch:
             exposure = np.clip((rms - 0.0025) / (0.012 - 0.0025), 0, 1)
             exposure *= exposure * (3 - 2 * exposure)
             gain = soil + exposure[..., None] * (exposed - soil)
-        return _PatchTint(roi, 1 + fade[..., None] * (gain - 1))
+        tint = weight
+        if not patch_blend_m:
+            # Preserve the original independent elliptical colour mask.
+            u = 2 * (x - self.center_xy_m[0]) / extents[0]
+            v = 2 * (y - self.center_xy_m[1]) / extents[1]
+            radius = np.hypot(u[None, :], v[:, None]).astype(np.float32)
+            tint = np.clip((1.0 - radius) / 0.55, 0, 1)
+            tint *= tint * (3 - 2 * tint)
+        return _PatchTint(roi, 1 + tint[..., None] * (gain - 1))

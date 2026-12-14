@@ -1,5 +1,6 @@
 # 在仓库根目录运行 python collect_dog_pose_dataset.py 即可采集。
 # 命令行可临时覆盖同名设置。相对路径以本文件所在目录为准。
+# 调参示例和生效范围见 analysis/dog_pose_scene.md。
 
 # 保存位置和设备。{timestamp} 每次启动时替换为当前时间，已有数据不会被覆盖。
 output: logs/dog_pose/ce4_{timestamp}
@@ -30,8 +31,109 @@ no_skeleton: true
 # 月面。实测 NPZ 默认读取 dog/ground_patches.yaml，临时停用可加 --no-measured-ground。
 reference_surface: true
 no_measured_ground: false
+# 0 到 1，控制细颗粒、浅凹痕和由 NPZ 合成的补充细节。设为 0 仍保留原位实测区。
 ground_grain_strength: 0.95
 ground_relief_strength: 1.0
-ground_chip_density: 1         # 普通区域每平方米碎石数
+ground_chip_density: 3         # 普通区域每平方米平均碎石数，露头密，细土稀
 ground_band_chip_density: 90   # 碎石带最密处每平方米碎石数
 prominent_craters: false
+
+# 进阶设置。只调整常用参数时保留下方默认值即可。
+# 保存后用 python collect_dog_pose_dataset.py --check-config 核对，省去启动仿真的时间。
+scene:
+  sun:
+    skydome: false            # 黑色天空。low_res 恢复原星空，null 沿用 dog/stand.yaml
+    ambient_intensity: 0.0    # 环境补光
+    angle_deg: 0.53           # 太阳光源角直径，增大后投影边缘更柔和
+    fixed: false              # 动态采集时设为 true 可锁定以下方位角、仰角和强度
+    seed: null                # null 沿用每组运动种子。填整数可让各组光照一致
+    azimuth_deg: null         # 初始方位角。null 由种子决定
+    azimuth_speed_deg_s: 3.6  # 每秒转过的角度，负值反向
+    phase_rad: null           # 仰角和强度共用初相位，null 由种子决定
+    elevation_deg: 42
+    elevation_amplitude_deg: 20
+    elevation_rate_rad_s: 0.083
+    intensity: 1080
+    intensity_amplitude: 280
+    intensity_rate_rad_s: 0.11
+    static:                  # 仅 dynamic_frames 为 null 时使用。每行是方位角、仰角、光强
+      - [0, 60, 1361]
+      - [120, 35, 1100]
+      - [240, 20, 750]
+
+  station:
+    height_m: 5.0            # 固定相机距当地地面的高度
+    look_y_m: -3.90          # 注视点的世界 Y 坐标（米）。越负看得越远，原值 -3.47
+    lander_offset_m: 3.9     # 着陆器在镜头后方的距离，过小会挡住镜头
+
+  rocks:                     # 大块扫描岩石，仅用于显示。路线附近的岩石会隐藏
+    seed: 17
+    band_count: 205
+    plain_count: 12
+    fragment_width_m: [0.03, 0.28]
+    slab_width_m: [0.40, 0.95]
+    clearing_radius_m: 1.25
+
+  ground:
+    seed: 17                 # 月壤起伏、撞击坑和合成纹理
+    resolution_px: 8192      # 近景图集。48 米范围下约 5.86 毫米/像素
+    base_gray: 120           # 近景与远景共用的灰度底色，0 到 255
+    tint_rgb: [1.006, 1.0, 0.988]  # RGB 顺序，轻微暖灰
+    detail_tile_px: 2048     # 细颗粒贴图边长，可选 512、1024、2048、4096
+    detail_normal_strength: 0.65
+    detail_grain_contrast: 0.12
+    soil_texture_strength: 1.0  # 原位样本以外的嫦娥四号合成纹理倍率，0 只关闭这一项
+    # 整体地形边长由 dog/stand.yaml 的 env.scenery.patch_size_m 控制。
+    apollo17_dom_strength: 0.85  # 从 dog/apollo17/ 读取 0.6 米正射图。0 关闭，1 最大
+    mid_detail_strength: 0.8  # 中景月壤的明暗与法线，0 关闭，1 最强。只影响材质
+    mid_relief_strength: 0.8  # 25～100 米内的合成起伏。改变地形和碰撞，乘以 ground_relief_strength
+    mid_rock_density: 0.06    # 中景扫描碎石，单位为颗/平方米。边缘渐疏，0 关闭，无碰撞
+    distant_detail_strength: 0.75  # 远景图集的合成明暗和法线
+
+    # 每行依次为水平尺度（米）、底色对比、起伏高度系数（米）。
+    # 起伏会按网格分辨率分到真实几何与法线，最小尺度自动用于细土调制。
+    layers:
+      - [3.0,   0.043, 0.120]
+      - [1.6,   0.036, 0.090]
+      - [0.64,  0.028, 0.042]
+      - [0.15,  0.026, 0.006]
+      - [0.038, 0.020, 0.001]
+    pebble_layers:
+      - [0.13,  0.24, 0.020]
+      - [0.054, 0.18, 0.0075]
+
+    # 三种凹坑各自的目标密度，单位为每平方米数量
+    soil_pits_per_m2: 4.5       # 厘米级浅痕，仅影响材质
+    small_impacts_per_m2: 0.43  # 小撞击坑，可分辨的部分进入网格
+    soil_hollows_per_m2: 0.045  # 真实凹地，避开实测样本
+    grid_spacing_m: 0.125       # 全近景网格。间距越小，几何和碰撞成本越高
+    patch_grid_spacing_m: 0.0625  # 仅在实测范围加密。null 或不小于上项时关闭
+    patch_blend_m: 0.65      # 每块实测月壤向内过渡的宽度（米），上限为短边的 36%。0 恢复旧混合
+    edge_fade_m: 2.0         # 几何起伏在近景边缘收平的宽度
+    material_blend_m: 6.0    # 整张近景图集与中景的过渡宽度（米）。null 沿用 edge_fade_m
+    foothills_strength: 0.00    # 0 保留原山形，1 为完整高度。山脚避开实测区
+    craters:                    # 顶部 prominent_craters 打开后生效，自动避开实测区
+      # 中心 X、中心 Y、半径、深度（米）、轮廓相位（弧度）
+      - [0.3, -13.4, 1.60, 0.56, 0.3]
+      - [-4.1, -6.8, 1.05, 0.35, 1.8]
+      - [-1.0, -1.9, 0.70, 0.24, 3.2]
+      - [2.75, -11.35, 0.76, 0.20, 4.7]
+
+    chips:                     # 厘米级可投影碎石，数量由上方两项 density 控制
+      seed: 24
+      width_m: [0.012, 0.055]
+      density_variation: 0.85  # 0 接近均匀，1 更集中在露头
+    gravel:                    # 纹理、小碎石和大块岩石共用碎石带
+      seed: 17
+      offset_x_m: 0.0
+      width_scale: 1.0
+      shoulder_height_m: 0.115
+      scan_scale_rgb: [0.48, 0.48, 0.48]
+      dust_bias_rgb: [0.149, 0.145, 0.137]
+
+    # 各行是 [平铺宽度（米）, 最大混合权重]。权重填 0 停用，缺包时跳过。
+    materials:
+      ground_grey: [1.5, 0.32]        # 细土和微法线，宽度也决定细颗粒大小
+      rocks_ground_09: [2.4, 0.76]   # 露出的岩层
+      gravel_ground_01: [1.8, 0.18]  # 细土与岩层的过渡带
+      river_small_rocks: [1.2, 0.08] # 仅叠加局部细法线和粗糙度

@@ -1,13 +1,21 @@
 # 复制到 dog/ground_patches.yaml 后，带 --calibration 和 --reference-surface 的采集或预览会自动使用此清单。
-# 相对路径以本 YAML 所在目录为准。每行一块，行首加 # 可暂时停用，全部停用可写 patches: []。
-# 修改 ce4_ground_regions*.json 的裁剪范围、坐标或调色后，请先重新生成对应 NPZ。
+# 相对路径以本 YAML 所在目录为准。可使用路径或带调色值的配置块，全部停用可写 patches: []。
+# 调色直接改下面的线性 RGB 倍率，删除对应键会沿用 NPZ。修改裁剪范围或坐标后才需重新生成 NPZ。
 patches:
   # 原有三块
   - ../logs/dog_pose/ce4_regions/fine_soil/patch_color.npz
   - ../logs/dog_pose/ce4_regions/crater_rim/patch_color.npz
   - ../logs/dog_pose/ce4_regions/debris/patch_color.npz
-  # 机器狗前方四块
-  - ../logs/dog_pose/ce4_regions_extra/front_granular/patch_color.npz
-  - ../logs/dog_pose/ce4_regions_extra/left_fines/patch_color.npz
-  - ../logs/dog_pose/ce4_regions_extra/right_grit/patch_color.npz
-  - ../logs/dog_pose/ce4_regions_extra/far_pebbles/patch_color.npz
+  # 机器狗前方四块。soil 是细土，exposed 是粗糙露头。均为人工调色。
+  - path: ../logs/dog_pose/ce4_regions_extra/front_granular/patch_color.npz
+    soil_rgb_gain: [0.97, 0.96, 0.94]
+    exposed_rgb_gain: [1.22, 1.16, 1.09]
+  - path: ../logs/dog_pose/ce4_regions_extra/left_fines/patch_color.npz
+    soil_rgb_gain: [0.92, 0.94, 0.97]
+    exposed_rgb_gain: [1.08, 1.07, 1.05]
+  - path: ../logs/dog_pose/ce4_regions_extra/right_grit/patch_color.npz
+    soil_rgb_gain: [0.91, 0.93, 0.96]
+    exposed_rgb_gain: [1.32, 1.24, 1.14]
+  - path: ../logs/dog_pose/ce4_regions_extra/far_pebbles/patch_color.npz
+    soil_rgb_gain: [0.98, 0.98, 0.96]
+    exposed_rgb_gain: [1.17, 1.13, 1.07]

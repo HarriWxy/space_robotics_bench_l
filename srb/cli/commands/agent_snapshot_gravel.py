@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
+
+from srb.cli.commands.agent_snapshot_settings import DEFAULT_SCENE, GravelSettings
 
 # Along the outcrop from far to near: world Y, centre X, half-width (metres),
 # and exposed fraction. Zero exposure leaves a gap between patches of rubble.
@@ -28,15 +32,25 @@ _SECTIONS = np.array(
     dtype=np.float32,
 )
 
-# Conservative bounds for the noisy belt and its apron. The atlas mask and
-# mesh scatter use the same limits, even when the centreline is edited.
-GRAVEL_MIN_XY = (np.min(_SECTIONS[:, 1] - 4 * _SECTIONS[:, 2]), _SECTIONS[0, 0])
-GRAVEL_MAX_XY = (np.max(_SECTIONS[:, 1] + 4 * _SECTIONS[:, 2]), _SECTIONS[-1, 0])
 
-_NOISE = np.random.default_rng(17).uniform(-1, 1, (64, 64)).astype(np.float32)
+def gravel_bounds(
+    settings: GravelSettings,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Conservative shared bounds for the deposit and its noisy outer apron."""
+    y, x, width, _ = _SECTIONS.T
+    x = x + settings.offset_x_m
+    width = width * settings.width_scale
+    return (np.min(x - 4 * width), y[0]), (np.max(x + 4 * width), y[-1])
 
 
-def _value_noise(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+@lru_cache(maxsize=8)
+def _noise_table(seed: int) -> np.ndarray:
+    table = np.random.default_rng(seed).uniform(-1, 1, (64, 64)).astype(np.float32)
+    table.flags.writeable = False
+    return table
+
+
+def _value_noise(u: np.ndarray, v: np.ndarray, seed: int) -> np.ndarray:
     """Evaluate continuous noise at the same coordinates for meshes and texels."""
     i = np.floor(u).astype(np.int32)
     j = np.floor(v).astype(np.int32)
@@ -44,36 +58,44 @@ def _value_noise(u: np.ndarray, v: np.ndarray) -> np.ndarray:
     dv = v - j.astype(np.float32)
     du *= du * (3.0 - 2.0 * du)
     dv *= dv * (3.0 - 2.0 * dv)
-    size = _NOISE.shape[0]
+    noise = _noise_table(seed)
+    size = noise.shape[0]
     left, right = i % size, (i + 1) % size
     lower, upper = j % size, (j + 1) % size
-    a = _NOISE[lower, left] * (1.0 - du) + _NOISE[lower, right] * du
-    b = _NOISE[upper, left] * (1.0 - du) + _NOISE[upper, right] * du
+    a = noise[lower, left] * (1.0 - du) + noise[lower, right] * du
+    b = noise[upper, left] * (1.0 - du) + noise[upper, right] * du
     return a + (b - a) * dv
 
 
-def gravel_band_weight(x: float | np.ndarray, y: float | np.ndarray):
+def soil_exposure(x: np.ndarray, y: np.ndarray, seed: int = 17) -> np.ndarray:
+    """Return the exposed fraction shared by soil textures and chip placement."""
+    broad = _value_noise(0.52 * x + 0.32 * y, 0.83 * y - 0.51 * x, seed)
+    edges = _value_noise(2.17 * x - 1.63 * y, 2.06 * y + 1.14 * x, seed)
+    return np.clip(0.50 + 0.92 * broad + 0.48 * edges, 0.0, 1.0)
+
+
+def gravel_band_weight(
+    x: float | np.ndarray,
+    y: float | np.ndarray,
+    settings: GravelSettings = DEFAULT_SCENE.ground.gravel,
+):
     """Return exposure from dust (0) to gravel (1) at world coordinates in metres."""
     along_y, centre_x, half_width, exposure = _SECTIONS.T
+    low, high = gravel_bounds(settings)
     x, y = np.broadcast_arrays(np.asarray(x, np.float32), np.asarray(y, np.float32))
     # Evaluate the fine field only on the part of the terrain atlas containing
     # the deposit. Scalar rock queries and 2D atlas queries use the same field.
-    active = (
-        (y >= GRAVEL_MIN_XY[1])
-        & (y <= GRAVEL_MAX_XY[1])
-        & (x >= GRAVEL_MIN_XY[0])
-        & (x <= GRAVEL_MAX_XY[0])
-    )
+    active = (y >= low[1]) & (y <= high[1]) & (x >= low[0]) & (x <= high[0])
     weight = np.zeros(x.shape, dtype=np.float32)
     x, y = x[active], y[active]
-    centre = np.interp(y, along_y, centre_x).astype(np.float32)
-    width = np.interp(y, along_y, half_width).astype(np.float32)
+    centre = np.interp(y, along_y, centre_x).astype(np.float32) + settings.offset_x_m
+    width = np.interp(y, along_y, half_width).astype(np.float32) * settings.width_scale
     strength = np.interp(y, along_y, exposure).astype(np.float32)
 
     # Metre-scale bends in the ledge and smaller patches where it breaks up.
-    bend = _value_noise(0.80 * x + 0.32 * y, 0.70 * y - 0.38 * x)
-    fracture = _value_noise(2.1 * x - 0.85 * y + 13.0, 1.8 * y + 0.8 * x)
-    pockets = _value_noise(5.2 * x + 2.4 * y, 4.0 * y - 1.7 * x + 8.0)
+    bend = _value_noise(0.80 * x + 0.32 * y, 0.70 * y - 0.38 * x, settings.seed)
+    fracture = _value_noise(2.1 * x - 0.85 * y + 13.0, 1.8 * y + 0.8 * x, settings.seed)
+    pockets = _value_noise(5.2 * x + 2.4 * y, 4.0 * y - 1.7 * x + 8.0, settings.seed)
     across = (x - centre) / width - 1.15 * bend - 0.32 * fracture
     face = np.clip(1.25 - np.abs(across + 0.28), 0.0, 1.0)
     # Fragments from the face also form a wider, less continuous apron on one side.

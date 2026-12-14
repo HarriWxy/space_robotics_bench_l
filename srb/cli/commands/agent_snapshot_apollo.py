@@ -23,6 +23,7 @@ def apollo_camera_station(
     terrain_path: str,
     camera_eye: Sequence[float],
     camera_lookat: Sequence[float],
+    offset_m: float = 3.9,
 ) -> Iterator[dict]:
     """Ground the lander just behind the existing optical centre for one sequence."""
     import omni.usd
@@ -41,8 +42,8 @@ def apollo_camera_station(
         raise ValueError("The fixed camera needs a horizontal viewing direction.")
     # With the legs diagonal to the viewing axis the mesh extends 3.37 m
     # forward. A 3.9 m offset puts both front pads behind the camera station.
-    x = camera_eye[0] + 3.9 * dx / length
-    y = camera_eye[1] + 3.9 * dy / length
+    x = camera_eye[0] + offset_m * dx / length
+    y = camera_eye[1] + offset_m * dy / length
     up = Gf.Vec3d(0, 0, 1)
     yaw = Gf.Rotation(up, degrees(atan2(dy, dx)) - 45.0)
     pads = [Gf.Vec3d(px, py, _PAD_Z_M) for px, py in _PAD_XY]

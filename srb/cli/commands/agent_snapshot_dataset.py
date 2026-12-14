@@ -23,6 +23,11 @@ from random import Random
 from typing import TYPE_CHECKING
 
 from srb.cli.commands.agent_snapshot_render import DOG_HORIZONTAL_FOV_DEG
+from srb.cli.commands.agent_snapshot_settings import (
+    DEFAULT_SCENE,
+    CaptureScene,
+    StationSettings,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -33,14 +38,7 @@ if TYPE_CHECKING:
     from srb.cli.commands.agent_snapshot_calibration import SnapshotCalibration
 
 
-# Azimuth, elevation and directional-light intensity for each condition.
-_SUNLIGHT = (
-    (0.0, 60.0, 1361.0),
-    (120.0, 35.0, 1100.0),
-    (240.0, 20.0, 750.0),
-)
-_CAMERA_HEIGHT_M = 5.0
-_CAMERA_LOOK_Y_M = -3.47
+_PATH_CENTER_Y_M = -3.47
 
 
 def _terrain_height(terrain_path: str, x: float, y: float) -> float:
@@ -65,18 +63,22 @@ def _terrain_height(terrain_path: str, x: float, y: float) -> float:
     return max(heights)
 
 
-def _configure_fixed_camera(env: AnyEnv) -> str:
+def _configure_fixed_camera(
+    env: AnyEnv, station: StationSettings = DEFAULT_SCENE.station
+) -> str:
     """Place the calibrated camera and return the path of its terrain."""
     task = env.unwrapped
     terrain_path = task.cfg.scene.scenery.prim_path
     camera_ground_z = _terrain_height(terrain_path, 0.0, 0.0)
     task.cfg.viewer.origin_type = "world"
-    task.cfg.viewer.eye = (0.0, 0.0, camera_ground_z + _CAMERA_HEIGHT_M)
-    task.cfg.viewer.lookat = (0.0, _CAMERA_LOOK_Y_M, camera_ground_z)
+    task.cfg.viewer.eye = (0.0, 0.0, camera_ground_z + station.height_m)
+    task.cfg.viewer.lookat = (0.0, station.look_y_m, camera_ground_z)
     return terrain_path
 
 
-def _sunlight_setter(env: AnyEnv) -> Callable[[float, float, float], None]:
+def _sunlight_setter(
+    env: AnyEnv, angle_deg: float | None = None
+) -> Callable[[float, float, float], None]:
     import omni.usd
     from pxr import UsdLux
 
@@ -86,6 +88,8 @@ def _sunlight_setter(env: AnyEnv) -> Callable[[float, float, float], None]:
     task = env.unwrapped
     stage = omni.usd.get_context().get_stage()
     sun = UsdLux.DistantLight(stage.GetPrimAtPath(task.cfg.scene.sunlight.prim_path))
+    if angle_deg is not None:
+        sun.CreateAngleAttr().Set(angle_deg)
     sun_view = get_scene_entity(task.scene, "sunlight")
 
     def set_sunlight(azimuth: float, elevation: float, intensity: float) -> None:
@@ -123,6 +127,7 @@ def _capture_fixed_dataset(
     env: AnyEnv,
     sim_app: SimulationApp,
     *,
+    scene: CaptureScene,
     output: Path,
     calibration: SnapshotCalibration,
     count: int,
@@ -148,13 +153,24 @@ def _capture_fixed_dataset(
     viewer = env.unwrapped.cfg.viewer
     with ExitStack() as scene_assets:
         capture_surface = scene_assets.enter_context(
-            dataset_rocks(terrain_path, surface_detail, rock_clearings)
+            dataset_rocks(
+                terrain_path,
+                surface_detail,
+                rock_clearings,
+                scene.rocks,
+                scene.ground.gravel,
+            )
         )
         if apollo_dog_view:
             from srb.cli.commands.agent_snapshot_apollo import apollo_camera_station
 
             lander = scene_assets.enter_context(
-                apollo_camera_station(terrain_path, viewer.eye, viewer.lookat)
+                apollo_camera_station(
+                    terrain_path,
+                    viewer.eye,
+                    viewer.lookat,
+                    scene.station.lander_offset_m,
+                )
             )
         _capture_snapshot(
             env,
@@ -187,7 +203,9 @@ def _capture_fixed_dataset(
             sample["dog_view_pose"] = f"dog_view/{sample['pose']}"
     manifest = {
         "robot_model": env.unwrapped.cfg._robot.name(),
-        "camera_height_above_local_ground_m": _CAMERA_HEIGHT_M,
+        "camera_height_above_local_ground_m": scene.station.height_m,
+        "station_settings": scene.station.model_dump(),
+        "sun_settings": scene.sun.model_dump(),
         "camera_eye_world_m": viewer.eye,
         "camera_lookat_world_m": viewer.lookat,
         "render_scale": render_scale,
@@ -227,6 +245,7 @@ def collect_dog_pose_dataset(
     env: AnyEnv,
     sim_app: SimulationApp,
     *,
+    scene: CaptureScene = DEFAULT_SCENE,
     output: Path,
     calibration: SnapshotCalibration,
     distances: Sequence[float],
@@ -252,8 +271,8 @@ def collect_dog_pose_dataset(
     task = env.unwrapped
     robot = task.scene["robot"]
     drop_height = dog_geometry(robot.cfg.spawn.usd_path).drop_height
-    terrain_path = _configure_fixed_camera(env)
-    set_sunlight = _sunlight_setter(env)
+    terrain_path = _configure_fixed_camera(env, scene.station)
+    set_sunlight = _sunlight_setter(env, scene.sun.angle_deg)
 
     ground_z = {
         distance: _terrain_height(terrain_path, 0.0, -distance)
@@ -262,12 +281,12 @@ def collect_dog_pose_dataset(
     joint_position = robot.data.default_joint_pos.torch.clone()
     joint_velocity = torch.zeros_like(joint_position)
     root_velocity = joint_position.new_zeros((1, 6))
-    cases = list(product(distances, yaws, _SUNLIGHT))
+    cases = list(product(distances, yaws, scene.sun.static))
     samples = []
 
     def prepare_frame(index: int) -> None:
         distance, yaw, (azimuth, elevation, intensity) = cases[index]
-        if index % len(_SUNLIGHT) == 0:
+        if index % len(scene.sun.static) == 0:
             root_pose = joint_position.new_tensor(
                 [
                     [
@@ -314,6 +333,7 @@ def collect_dog_pose_dataset(
     _capture_fixed_dataset(
         env,
         sim_app,
+        scene=scene,
         output=output,
         count=len(cases),
         calibration=calibration,
@@ -323,7 +343,9 @@ def collect_dog_pose_dataset(
         export_skeleton=export_skeleton,
         render_scale=render_scale,
         surface_detail=surface_detail,
-        rock_clearings=[(0.0, -distance, 1.25) for distance in ground_z],
+        rock_clearings=[
+            (0.0, -distance, scene.rocks.clearing_radius_m) for distance in ground_z
+        ],
         apollo_dog_view=apollo_dog_view,
         dog_camera_pitch_deg=dog_camera_pitch_deg,
         dog_camera_hfov_deg=dog_camera_hfov_deg,
@@ -336,6 +358,7 @@ def collect_dog_pose_sequence(
     env: AnyEnv,
     sim_app: SimulationApp,
     *,
+    scene: CaptureScene = DEFAULT_SCENE,
     output: Path,
     calibration: SnapshotCalibration,
     count: int,
@@ -362,8 +385,8 @@ def collect_dog_pose_sequence(
 
     robot = env.unwrapped.scene["robot"]
     geometry = dog_geometry(robot.cfg.spawn.usd_path)
-    terrain_path = _configure_fixed_camera(env)
-    set_sunlight = _sunlight_setter(env)
+    terrain_path = _configure_fixed_camera(env, scene.station)
+    set_sunlight = _sunlight_setter(env, scene.sun.angle_deg)
     rest_joints = robot.data.default_joint_pos.torch
     joint_velocity = torch.zeros_like(rest_joints)
     root_velocity = rest_joints.new_zeros((1, 6))
@@ -373,11 +396,16 @@ def collect_dog_pose_sequence(
     y_radius = rng.uniform(1.0, 1.5)
     turn_rate = rng.choice((-1.0, 1.0)) * rng.uniform(0.36, 0.5)
     light_azimuth = rng.uniform(0.0, 360.0)
+    # Preserve the original motion RNG stream even when sun settings change.
+    if scene.sun.seed is not None:
+        sun_rng = Random(scene.sun.seed)
+        light_phase = sun_rng.uniform(0.0, tau)
+        light_azimuth = sun_rng.uniform(0.0, 360.0)
     samples: list[dict] = []
 
     initial_sway = 2.0 * phase + sway
     initial_x = x_radius * cos(phase) + 0.12 * sin(initial_sway)
-    initial_y = _CAMERA_LOOK_Y_M + y_radius * sin(phase) + 0.12 * cos(initial_sway)
+    initial_y = _PATH_CENTER_Y_M + y_radius * sin(phase) + 0.12 * cos(initial_sway)
     offset_x, offset_y = (0.0, 0.0)
     if start_xy is not None:
         offset_x = start_xy[0] - initial_x
@@ -390,7 +418,7 @@ def collect_dog_pose_sequence(
         sway_angle = 2.0 * angle + sway
         return (
             x_radius * cos(angle) + 0.12 * sin(sway_angle) + offset_x,
-            _CAMERA_LOOK_Y_M
+            _PATH_CENTER_Y_M
             + y_radius * sin(angle)
             + 0.12 * cos(sway_angle)
             + offset_y,
@@ -423,10 +451,9 @@ def collect_dog_pose_sequence(
             position=joint_position, velocity=joint_velocity
         )
 
-        # The sun sweeps faster than real lunar time for visual variation.
-        azimuth = (light_azimuth + 3.60 * time_s) % 360.0
-        elevation = 42.0 + 20.0 * sin(0.083 * time_s + light_phase)
-        intensity = 1080.0 + 280.0 * cos(0.11 * time_s + light_phase)
+        azimuth, elevation, intensity = scene.sun.sample(
+            time_s, light_azimuth, light_phase
+        )
         set_sunlight(azimuth, elevation, intensity)
         if frame_range is not None and index < frame_range[0]:
             return
@@ -444,12 +471,16 @@ def collect_dog_pose_sequence(
     segments = max(1, ceil(sweep / 0.12))
     signed_sweep = copysign(sweep, turn_rate)
     rock_clearings = [
-        (*position_at_angle(phase + signed_sweep * i / segments), 1.25)
+        (
+            *position_at_angle(phase + signed_sweep * i / segments),
+            scene.rocks.clearing_radius_m,
+        )
         for i in range(segments + 1)
     ]
     _capture_fixed_dataset(
         env,
         sim_app,
+        scene=scene,
         output=output,
         count=count,
         calibration=calibration,

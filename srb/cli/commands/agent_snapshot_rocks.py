@@ -8,50 +8,50 @@ from math import hypot
 from random import Random
 from typing import TYPE_CHECKING
 
+from srb.cli.commands.agent_snapshot_settings import (
+    DEFAULT_SCENE,
+    GravelSettings,
+    RockSettings,
+)
+
 if TYPE_CHECKING:
     from pxr import Usd, UsdGeom, UsdShade
 
 
-_BAND_ROCK_COUNT = 205
-_PLAIN_ROCK_COUNT = 12
-_FRAGMENT_WIDTH_M = (0.03, 0.28)
-_SLAB_WIDTH_M = (0.40, 0.95)
-_SCAN_SCALE = (0.48, 0.48, 0.48)
-_DUST_BIAS = (0.149, 0.145, 0.137)
-
-
-def _dataset_rock_sites(seed: int) -> tuple[list[tuple[float, float]], list[float]]:
+def _dataset_rock_sites(
+    rocks: RockSettings, gravel: GravelSettings
+) -> tuple[list[tuple[float, float]], list[float]]:
     """Sample rock centres and widths against the same world-space mask as the soil."""
     import numpy as np
 
     from srb.cli.commands.agent_snapshot_gravel import (
-        GRAVEL_MAX_XY,
-        GRAVEL_MIN_XY,
         gravel_band_weight,
+        gravel_bounds,
     )
 
-    rng = np.random.default_rng(seed)
+    low, high = gravel_bounds(gravel)
+    rng = np.random.default_rng(rocks.seed)
     positions: list[tuple[float, float]] = []
     widths: list[float] = []
     # Place the largest exposures first. Their neighbourhoods retain more
     # broken fragments than the gaps between them.
-    slab_count = (_BAND_ROCK_COUNT + 8) // 17
+    slab_count = (rocks.band_count + 8) // 17
     slabs: list[tuple[float, float, float]] = []
     for region, count in (
         ("slab", slab_count),
-        ("debris", _BAND_ROCK_COUNT - slab_count),
-        ("plain", _PLAIN_ROCK_COUNT),
+        ("debris", rocks.band_count - slab_count),
+        ("plain", rocks.plain_count),
     ):
         if count == 0:
             continue
         # Draw a pool of candidates so the texture mask is evaluated in one pass.
         # The finite pool also bounds work if the band is moved outside the window.
         candidates = rng.uniform(
-            GRAVEL_MIN_XY,
-            (max(6.0, GRAVEL_MAX_XY[0]), GRAVEL_MAX_XY[1]),
+            low,
+            (max(6.0, high[0]), high[1]),
             size=(count * 128, 2),
         )
-        exposure = gravel_band_weight(candidates[:, 0], candidates[:, 1])
+        exposure = gravel_band_weight(candidates[:, 0], candidates[:, 1], gravel)
         if region == "slab":
             weights = exposure**2
         elif region == "debris":
@@ -67,10 +67,11 @@ def _dataset_rock_sites(seed: int) -> tuple[list[tuple[float, float]], list[floa
         target = len(positions) + count
         for x, y in candidates[rng.random(len(candidates)) < weights]:
             width = (
-                rng.uniform(*_SLAB_WIDTH_M)
+                rng.uniform(*rocks.slab_width_m)
                 if region == "slab"
-                else _FRAGMENT_WIDTH_M[0]
-                + (_FRAGMENT_WIDTH_M[1] - _FRAGMENT_WIDTH_M[0]) * rng.random() ** 3
+                else rocks.fragment_width_m[0]
+                + (rocks.fragment_width_m[1] - rocks.fragment_width_m[0])
+                * rng.random() ** 3
             )
             # Allow for rotation of the mesh's horizontal bounding box.
             if any(
@@ -116,6 +117,8 @@ def dataset_rocks(
     terrain_path: str,
     surface_detail: dict | None,
     clearings: Sequence[tuple[float, float, float]],
+    rocks: RockSettings = DEFAULT_SCENE.rocks,
+    gravel: GravelSettings = DEFAULT_SCENE.ground.gravel,
 ) -> Generator[dict | None]:
     """Keep a fixed scatter visible for a complete reference-style capture."""
     if surface_detail is None or surface_detail.get("style") != "reference":
@@ -129,8 +132,8 @@ def dataset_rocks(
     with Usd.EditContext(stage, stage.GetSessionLayer()):
         group = UsdGeom.Xform.Get(stage, "/World/DatasetRocks")
         if not group:
-            rng = Random(17)
-            positions, widths = _dataset_rock_sites(17)
+            rng = Random(rocks.seed)
+            positions, widths = _dataset_rock_sites(rocks, gravel)
             try:
                 group = _author_rocks(
                     stage,
@@ -138,8 +141,10 @@ def dataset_rocks(
                     "DatasetRocks",
                     positions,
                     rng,
-                    (_FRAGMENT_WIDTH_M[0], _SLAB_WIDTH_M[1]),
+                    (rocks.fragment_width_m[0], rocks.slab_width_m[1]),
                     widths=widths,
+                    rocks=rocks,
+                    gravel=gravel,
                 )
             except Exception:
                 stage.RemovePrim("/World/DatasetRocks")
@@ -148,7 +153,7 @@ def dataset_rocks(
         patches = surface_detail.get("measured_ground_patches", ())
         if "measured_ground_patch" in surface_detail:
             patches = (surface_detail["measured_ground_patch"],)
-        _color_dataset_rocks(group, patches)
+        _color_dataset_rocks(group, patches, gravel)
         visible = 0
         for prim in group.GetPrim().GetChildren():
             x, y, _ = prim.GetAttribute("xformOp:translate").Get()
@@ -163,13 +168,16 @@ def dataset_rocks(
             **surface_detail,
             "rock_scatter": {
                 "source": "apollo_sample",
-                "seed": 17,
-                "width_range_m": [_FRAGMENT_WIDTH_M[0], _SLAB_WIDTH_M[1]],
-                "slab_width_range_m": list(_SLAB_WIDTH_M),
+                "seed": rocks.seed,
+                "clearing_radius_m": rocks.clearing_radius_m,
+                "placed_instances": len(group.GetPrim().GetChildren()),
+                "fragment_width_range_m": list(rocks.fragment_width_m),
+                "width_range_m": [rocks.fragment_width_m[0], rocks.slab_width_m[1]],
+                "slab_width_range_m": list(rocks.slab_width_m),
                 "slab_buried_fraction_range": [0.57, 0.75],
                 "placement": "gravel_band",
-                "requested_band_instances": _BAND_ROCK_COUNT,
-                "requested_plain_instances": _PLAIN_ROCK_COUNT,
+                "requested_band_instances": rocks.band_count,
+                "requested_plain_instances": rocks.plain_count,
                 "visible_instances": visible,
                 "collision": False,
             },
@@ -192,7 +200,9 @@ def _rock_texture(variant: Usd.Prim) -> UsdShade.Shader:
     return UsdShade.Shader(source.GetPrim())
 
 
-def _color_dataset_rocks(group: UsdGeom.Xform, patches: Sequence[dict]) -> None:
+def _color_dataset_rocks(
+    group: UsdGeom.Xform, patches: Sequence[dict], gravel: GravelSettings
+) -> None:
     """Apply the local regolith palette to both the mineral scan and its dust."""
     from pxr import Gf, Sdf
 
@@ -228,8 +238,8 @@ def _color_dataset_rocks(group: UsdGeom.Xform, patches: Sequence[dict]) -> None:
                     texture = _rock_texture(variant)
                     palette = patch["artistic_color_linear_rgb"]
                     for slot, original, gains, alpha in (
-                        ("scale", _SCAN_SCALE, palette["exposed"], 1.0),
-                        ("bias", _DUST_BIAS, palette["soil"], 0.0),
+                        ("scale", gravel.scan_scale_rgb, palette["exposed"], 1.0),
+                        ("bias", gravel.dust_bias_rgb, palette["soil"], 0.0),
                     ):
                         rgb = [
                             v * (1.0 + (g - 1.0) * level / 4)
@@ -252,6 +262,8 @@ def _author_rocks(
     clearings: Sequence[tuple[float, float, float]] = (),
     *,
     widths: Sequence[float] | None = None,
+    rocks: RockSettings = DEFAULT_SCENE.rocks,
+    gravel: GravelSettings = DEFAULT_SCENE.ground.gravel,
 ) -> UsdGeom.Xform:
     """Instance the scanned meshes at raycast heights with partial burial."""
     from pxr import Gf, Sdf, Usd, UsdGeom
@@ -274,10 +286,10 @@ def _author_rocks(
         texture = _rock_texture(variant)
         # Mix the linear scan color with gray dust and preserve its local variation.
         texture.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
-            Gf.Vec4f(*_SCAN_SCALE, 1.0)
+            Gf.Vec4f(*gravel.scan_scale_rgb, 1.0)
         )
         texture.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(
-            Gf.Vec4f(*_DUST_BIAS, 0.0)
+            Gf.Vec4f(*gravel.dust_bias_rgb, 0.0)
         )
         variants.append((variant_path, rock_bounds.ComputeAlignedRange()))
 
@@ -307,7 +319,7 @@ def _author_rocks(
             scale = width_m / max(size[0], horizontal)
             z_scale = scale * rng.uniform(0.48, 0.85)
             burial = rng.uniform(0.40, 0.74)
-            slab = width_m >= _SLAB_WIDTH_M[0]
+            slab = width_m >= rocks.slab_width_m[0]
             if slab:
                 burial = rng.uniform(0.57, 0.75)
                 z_scale *= 0.72

@@ -11,13 +11,31 @@ export struct ground_sample {
     float ao;
 };
 
-float3 sample_normal(uniform texture_2d image, float2 uv)
+float3 sample_normal(uniform texture_2d image, float2 uv, uniform tex::wrap_mode wrap = tex::wrap_clamp)
 {
-    float3 value = tex::lookup_float3(image, uv, tex::wrap_clamp, tex::wrap_clamp);
+    float3 value = tex::lookup_float3(image, uv, wrap, wrap);
     // RTX may pack normals in its hemi-octahedral representation.
     if (value.x > 1.5)
         return ::OmniPBRBase::HemiOctahedronToUnitVector((float2(value.x, value.y) - float2(2.5, 0.5)) * 2.0);
     return math::normalize(2.0 * value - float3(1.0));
+}
+
+// Reuse the paired, high-pass grain maps. XY perturb the tangent normal,
+// Z is the relative change in linear reflectance. Only these maps repeat.
+float3 soil_band(uniform texture_2d grain, uniform texture_2d normals,
+    float2 uv, float weight, uniform float bump, uniform float contrast)
+{
+    if (weight <= 0.0)
+        return float3(0.0);
+    float3 n = sample_normal(normals, uv, tex::wrap_repeat);
+    float value = (tex::lookup_float(grain, uv, tex::wrap_repeat, tex::wrap_repeat) * 255.0 - 128.0) / 42.0;
+    return weight * float3(bump * n.x, bump * n.y, contrast * value);
+}
+
+float linear_channel(float code)
+{
+    float x = math::clamp(code, 0.0, 1.0);
+    return x <= 0.04045 ? x / 12.92 : math::pow((x + 0.055) / 1.055, 2.4);
 }
 
 export ground_sample sample_ground(
@@ -33,7 +51,13 @@ export ground_sample sample_ground(
     uniform float2 distant_uv_scale,
     uniform float2 distant_uv_offset,
     uniform float atlas_edge_uv,
-    uniform float distant_gray_center)
+    uniform float distant_gray_center,
+    uniform float soil_base_gray,
+    uniform float3 soil_tint_rgb,
+    uniform texture_2d grain_texture,
+    uniform texture_2d detail_normalmap_texture,
+    uniform float atlas_width_m,
+    uniform float mid_detail_strength)
 {
     float2 edge = math::min(uv, float2(1.0) - uv);
     float local = math::smoothstep(0.0, atlas_edge_uv, math::min(edge.x, edge.y));
@@ -51,12 +75,32 @@ export ground_sample sample_ground(
     float3 source_rgb = tex::lookup_float3(distant_diffuse_texture, source_uv, tex::wrap_clamp, tex::wrap_clamp);
     // Match the near atlas's neutral base and its bounded sRGB-code variation.
     float gray = math::dot(source_rgb, float3(0.299, 0.587, 0.114));
-    float code = 128.0 / 255.0 + math::clamp(0.45 * (gray - distant_gray_center), -10.0 / 255.0, 10.0 / 255.0);
-    color tone = color(math::pow((code + 0.055) / 1.055, 2.4));
+    float code = soil_base_gray + math::clamp(0.45 * (gray - distant_gray_center), -10.0 / 255.0, 10.0 / 255.0);
+    color tone = color(linear_channel(code * soil_tint_rgb.x), linear_channel(code * soil_tint_rgb.y),
+        linear_channel(code * soil_tint_rgb.z));
     ground_sample far_ground = ground_sample(
         tone, sample_normal(distant_normal_texture, source_uv),
         tex::lookup_float(distant_roughness_texture, source_uv, tex::wrap_clamp, tex::wrap_clamp),
         tex::lookup_float(distant_ao_texture, source_uv, tex::wrap_clamp, tex::wrap_clamp));
+    if (mid_detail_strength > 0.0) {
+        // Anchor all scales to the terrain, including the fade distances.
+        // A ridge can hide the entire atlas edge from the low camera.
+        float2 xy = uv * atlas_width_m;
+        float radius = math::length(xy - float2(0.5 * atlas_width_m));
+        float fine = 1.0 - math::smoothstep(24.0, 120.0, radius);
+        float medium = 1.0 - math::smoothstep(36.0, 336.0, radius);
+        float coarse = 1.0 - math::smoothstep(96.0, 1200.0, radius);
+        float3 detail = soil_band(grain_texture, detail_normalmap_texture, xy / 64.0, fine, 0.62, 0.20)
+            + soil_band(grain_texture, detail_normalmap_texture, xy / 168.0, medium, 0.38, 0.11)
+            + soil_band(grain_texture, detail_normalmap_texture, xy / 560.0, coarse, 0.21, 0.08);
+        // The mesh still supplies slopes inside the edge. Limit additional
+        // relief there and ease in the small tone correction beyond it.
+        float outside = -math::min(edge.x, edge.y) * atlas_width_m;
+        float gain = mid_detail_strength * (0.55 + 0.45 * math::smoothstep(-2.0, 5.0, outside));
+        far_ground.tangent_normal = math::normalize(far_ground.tangent_normal
+            + gain * float3(detail.x, detail.y, 0.0));
+        far_ground.albedo *= math::max(0.2, 1.0 + gain * (detail.z + 0.08 * fine + 0.02 * medium));
+    }
     if (local <= 0.0)
         return far_ground;
     return ground_sample(

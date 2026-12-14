@@ -7,11 +7,13 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from srb.cli.commands.agent_snapshot_render import snapshot_history_frames
+from srb.cli.commands.agent_snapshot_settings import PatchInput
 
 
 def _frame_boundaries(count: int, workers: int, warmup: int) -> list[int]:
@@ -21,13 +23,30 @@ def _frame_boundaries(count: int, workers: int, warmup: int) -> list[int]:
     return [0, *(extra + i * (count - extra) // workers for i in range(1, workers + 1))]
 
 
-def _worker_options(argv: list[str]) -> list[str]:
-    parser = argparse.ArgumentParser(add_help=False)
+def _worker_options(
+    argv: list[str],
+    *,
+    patch_manifest: Path | None = None,
+    patch_inputs: Sequence[PatchInput] = (),
+) -> list[str]:
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--parallel-gpus", nargs="+", type=int)
     parser.add_argument("--output")
     parser.add_argument("--device")
     parser.add_argument("--overwrite", action="store_true")
+    if patch_manifest is not None:
+        parser.add_argument("--ground-patch-config")
+        parser.add_argument("--measured-ground-patch", action="append")
+        parser.add_argument("--no-measured-ground", action="store_true")
     _, worker_options = parser.parse_known_args(argv)
+    if patch_manifest is not None:
+        # Freeze resolved paths and colour overrides even for an empty selection.
+        # The normal YAML can change while the GPU workers are starting up.
+        patch_manifest.write_text(
+            json.dumps({"patches": [p.model_dump() for p in patch_inputs]}),
+            encoding="utf-8",
+        )
+        worker_options.append(f"--ground-patch-config={patch_manifest}")
     return worker_options
 
 
@@ -176,7 +195,15 @@ def collect_parallel(args: argparse.Namespace, argv: list[str], output: Path) ->
             )
             for index, gpu in enumerate(args.parallel_gpus)
         ]
-        _run_workers(shards, _worker_options(argv))
+        patch_manifest = (
+            Path(temporary) / "patches.yaml"
+            if args.reference_surface and args.calibration
+            else None
+        )
+        options = _worker_options(
+            argv, patch_manifest=patch_manifest, patch_inputs=args.patch_inputs
+        )
+        _run_workers(shards, options)
         for index in range(args.groups):
             group = Path(".") if args.groups == 1 else Path(f"group_{index:03d}")
             _merge_group(args, shards, group, output)
