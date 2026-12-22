@@ -1,4 +1,4 @@
-"""Encode synchronized RGB captures from the fixed and dog-mounted cameras."""
+"""Encode synchronized fixed, dog-mounted and optional launch camera captures."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 def encode_paired_videos(
     output: Path, fps: int, samples: Sequence[Mapping[str, object]]
 ) -> dict:
-    """Write two H.264 videos in manifest order and return their manifest entry."""
+    """Write H.264 videos in manifest order and return their manifest entry."""
     from PIL import Image
 
     if fps < 1 or not samples:
@@ -23,6 +23,8 @@ def encode_paired_videos(
             "Paired videos require a positive frame rate and at least one sample."
         )
     views = {"fixed_view": "image", "dog_view": "dog_view_image"}
+    if "launch_view_image" in samples[0]:
+        views["launch_view"] = "launch_view_image"
     filenames = {view: f"{view}.mp4" for view in views}
     for filename in filenames.values():
         if os.path.lexists(output / filename):

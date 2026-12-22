@@ -134,6 +134,7 @@ def save_snapshot_view(
     calibration: SnapshotCalibration | None = None,
     reprojection: SnapshotReprojection | None = None,
     resize: tuple[int, int] | None = None,
+    apollo_ascent: dict | None = None,
     writer: SnapshotWriter | None = None,
 ) -> None:
     """Read one frozen render and its optical parameters without advancing Kit."""
@@ -199,6 +200,7 @@ def save_snapshot_view(
             camera_from_world,
             intrinsics,
             distortion=distortion,
+            apollo_ascent=apollo_ascent,
         )
     if export_skeleton:
         from srb.cli.commands.agent_snapshot_skeleton import draw_shousuo_skeleton

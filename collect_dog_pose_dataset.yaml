@@ -22,6 +22,8 @@ motion_speed: 0.5       # 控制行进和步态速度，保持帧率不变。
 # 相机和图像。仅拍固定机位时，把 apollo_dog_view 改为 false。
 calibration: dog/camera_calibration_1920x1080.example.json
 apollo_dog_view: true
+apollo_liftoff_s: null  # 填 16 在第 16 秒分离上升级，同时输出 launch_view 跟拍
+apollo_dust_strength: 1.0  # 0 关闭喷流扬尘和碎片，最大 3
 dog_camera_pitch: 12    # 度，正值朝上
 dog_camera_hfov: 105    # 水平视场角，单位为度
 render_scale: 2         # 内部渲染倍率，保存尺寸由标定文件决定

@@ -49,6 +49,7 @@ def snapshot_pose_json(
     intrinsics: np.ndarray,
     *,
     distortion: tuple[float, float, float, float, float] | None = None,
+    apollo_ascent: dict | None = None,
 ) -> str:
     """Serialize world and optical frame poses for a frozen render."""
     from srb.utils.math import matrix_from_quat
@@ -87,6 +88,11 @@ def snapshot_pose_json(
         "T_camera_world": camera_from_world.tolist(),
         "robots": robots,
     }
+    if apollo_ascent is not None:
+        record["apollo_ascent"] = apollo_ascent.copy()
+        record["apollo_ascent"]["T_camera_ascent"] = (
+            camera_from_world @ np.asarray(apollo_ascent["T_world_ascent"])
+        ).tolist()
     if distortion is not None:
         record["image_origin"] = "first pixel center at (0, 0)"
         record["distortion_model"] = "opencv_pinhole"

@@ -142,6 +142,8 @@ def _capture_fixed_dataset(
     dog_camera_pitch_deg: float,
     dog_camera_hfov_deg: float,
     sequence_metadata: dict | None = None,
+    apollo_liftoff_s: float | None = None,
+    apollo_dust_strength: float = 1.0,
     frame_range: tuple[int, int] | None = None,
     preview: bool = False,
     writer_threads: int = 0,
@@ -151,6 +153,8 @@ def _capture_fixed_dataset(
 
     terrain_path = env.unwrapped.cfg.scene.scenery.prim_path
     viewer = env.unwrapped.cfg.viewer
+    launch = None
+    fps = sequence_metadata["fps"] if sequence_metadata else None
     with ExitStack() as scene_assets:
         capture_surface = scene_assets.enter_context(
             dataset_rocks(
@@ -172,6 +176,32 @@ def _capture_fixed_dataset(
                     scene.station.lander_offset_m,
                 )
             )
+            if apollo_liftoff_s is not None:
+                import omni.usd
+
+                from srb.cli.commands.agent_snapshot_apollo import ApolloLiftoff
+
+                launch = ApolloLiftoff(
+                    omni.usd.get_context().get_stage(),
+                    lander,
+                    liftoff_s=apollo_liftoff_s,
+                    duration_s=(count - 1) / fps - apollo_liftoff_s,
+                    seed=sequence_metadata["seed"],
+                    dust_strength=apollo_dust_strength,
+                    ground_height=lambda x, y: _terrain_height(terrain_path, x, y),
+                    aspect=calibration.image_size[0] / calibration.image_size[1],
+                )
+                lander["liftoff"] = launch.metadata
+
+        def prepare_capture(index: int) -> dict | None:
+            prepare_frame(index)
+            if launch is None:
+                return None
+            state = launch.update(index / fps)
+            if not preview and (frame_range is None or index >= frame_range[0]):
+                samples[-1]["apollo_ascent"] = state
+            return state
+
         _capture_snapshot(
             env,
             sim_app,
@@ -181,7 +211,9 @@ def _capture_fixed_dataset(
             warmup=warmup,
             export_pose=True,
             export_skeleton=export_skeleton,
-            prepare_fixed_view_frame=prepare_frame,
+            prepare_fixed_view_frame=prepare_capture,
+            launch_camera_path=launch.camera_path if launch is not None else None,
+            preview_fps=fps if launch is not None else None,
             render_scale=render_scale,
             dog_view_directory=output / "dog_view" if apollo_dog_view else None,
             dog_camera_pitch_deg=dog_camera_pitch_deg,
@@ -201,6 +233,9 @@ def _capture_fixed_dataset(
         if apollo_dog_view:
             sample["dog_view_image"] = f"dog_view/{sample['image']}"
             sample["dog_view_pose"] = f"dog_view/{sample['pose']}"
+        if launch is not None:
+            sample["launch_view_image"] = f"launch_view/{sample['image']}"
+            sample["launch_view_pose"] = f"launch_view/{sample['pose']}"
     manifest = {
         "robot_model": env.unwrapped.cfg._robot.name(),
         "camera_height_above_local_ground_m": scene.station.height_m,
@@ -371,6 +406,8 @@ def collect_dog_pose_sequence(
     render_scale: int = 1,
     surface_detail: dict | None = None,
     apollo_dog_view: bool = False,
+    apollo_liftoff_s: float | None = None,
+    apollo_dust_strength: float = 1.0,
     dog_camera_pitch_deg: float = 0.0,
     dog_camera_hfov_deg: float = DOG_HORIZONTAL_FOV_DEG,
     frame_range: tuple[int, int] | None = None,
@@ -378,6 +415,13 @@ def collect_dog_pose_sequence(
     writer_threads: int = 0,
 ) -> None:
     """Render a full motion sequence or a half-open range of its global frame indices."""
+    if apollo_liftoff_s is not None and (
+        not apollo_dog_view or not 0 <= apollo_liftoff_s < (count - 1) / fps
+    ):
+        raise ValueError(
+            "Apollo liftoff requires a paired capture with frames after ignition."
+        )
+
     import torch
 
     from srb.cli.commands.agent_snapshot_gait import dog_geometry, scripted_pose
@@ -455,7 +499,7 @@ def collect_dog_pose_sequence(
             time_s, light_azimuth, light_phase
         )
         set_sunlight(azimuth, elevation, intensity)
-        if frame_range is not None and index < frame_range[0]:
+        if preview or (frame_range is not None and index < frame_range[0]):
             return
         sample = _sample_record(
             index, count, azimuth, elevation, intensity, export_skeleton=export_skeleton
@@ -495,6 +539,8 @@ def collect_dog_pose_sequence(
         dog_camera_pitch_deg=dog_camera_pitch_deg,
         dog_camera_hfov_deg=dog_camera_hfov_deg,
         frame_range=frame_range,
+        apollo_liftoff_s=apollo_liftoff_s,
+        apollo_dust_strength=apollo_dust_strength,
         preview=preview,
         writer_threads=writer_threads,
         sequence_metadata={

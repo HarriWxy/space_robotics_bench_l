@@ -1146,7 +1146,9 @@ def _capture_snapshot(
     warmup: int = 16,
     export_pose: bool = False,
     export_skeleton: bool = False,
-    prepare_fixed_view_frame: Callable[[int], None] | None = None,
+    prepare_fixed_view_frame: Callable[[int], dict | None] | None = None,
+    launch_camera_path: str | None = None,
+    preview_fps: int | None = None,
     render_scale: int = 1,
     dog_view_directory: Path | None = None,
     dog_camera_pitch_deg: float = 0.0,
@@ -1267,6 +1269,16 @@ def _capture_snapshot(
                     )
                 )
 
+        launch = None
+        if launch_camera_path is not None and not preview:
+            launch = views.enter_context(
+                snapshot_annotators(
+                    sim_app,
+                    launch_camera_path,
+                    (width * render_scale, height * render_scale),
+                    camera_params=True,
+                )
+            )
         writer = None
         if writer_threads and not preview:
             from srb.cli.commands.agent_snapshot_render import SnapshotWriter
@@ -1277,8 +1289,9 @@ def _capture_snapshot(
         # before freezing physics and letting the camera accumulate samples.
         frames = range(start, start + 1) if preview else range(render_start, stop)
         for index in frames:
+            ascent = None
             if prepare_fixed_view_frame is not None:
-                prepare_fixed_view_frame(index)
+                ascent = prepare_fixed_view_frame(index)
             if index == start or prepare_fixed_view_frame is not None:
                 unwrapped.sim.forward()
             if mounted_transform is None:
@@ -1302,10 +1315,20 @@ def _capture_snapshot(
                     raise RuntimeError(
                         "The SRB preview requires an active Kit viewport."
                     )
-                viewport.camera_path = prim_path
+                viewport.camera_path = launch_camera_path or prim_path
                 logging.info("SRB preview ready. Close the window to exit.")
+                from time import monotonic
+
+                epoch = monotonic()
+                shown = index
                 try:
                     while sim_app.is_running():
+                        if preview_fps and prepare_fixed_view_frame is not None:
+                            current = int((monotonic() - epoch) * preview_fps) % count
+                            if current != shown:
+                                prepare_fixed_view_frame(current)
+                                unwrapped.sim.forward()
+                                shown = current
                         update_app_without_physics(sim_app)
                 except KeyboardInterrupt:
                     pass
@@ -1324,15 +1347,22 @@ def _capture_snapshot(
                 reprojection=reprojection,
                 export_pose=export_pose,
                 export_skeleton=export_skeleton,
+                apollo_ascent=ascent,
                 writer=writer,
             )
-            if dog is not None:
+            for view, directory in (
+                (dog, dog_view_directory),
+                (launch, output.parent / "launch_view"),
+            ):
+                if view is None:
+                    continue
                 save_snapshot_view(
                     unwrapped.scene,
-                    dog_view_directory / out.name,
-                    dog,
+                    directory / out.name,
+                    view,
                     export_pose=True,
                     resize=(width, height),
+                    apollo_ascent=ascent,
                     writer=writer,
                 )
 

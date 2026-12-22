@@ -1,4 +1,4 @@
-"""Capture calibrated quadruped images with an optional paired Apollo station and dog view."""
+"""Capture calibrated quadruped images with optional dog and Apollo launch views."""
 
 from __future__ import annotations
 
@@ -223,7 +223,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--preview",
         action="store_true",
-        help="Open the first sample in the SRB window without exporting the dataset.",
+        help="Preview the first sample, or play the Apollo launch, without exporting the dataset.",
     )
     parser.add_argument(
         "--overwrite",
@@ -246,6 +246,19 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Place an Apollo lander at the fixed camera station and capture synchronized "
         "front-facing dog images. Dynamic groups also produce one MP4 per view.",
+    )
+    parser.add_argument(
+        "--apollo-liftoff-s",
+        type=_finite_float_arg,
+        metavar="SECONDS",
+        help="Separate the Apollo ascent stage at this capture time and record a tracking camera.",
+    )
+    parser.add_argument(
+        "--apollo-dust-strength",
+        type=_finite_float_arg,
+        default=1.0,
+        metavar="0..3",
+        help="Scale liftoff dust and debris. Zero disables the effects.",
     )
     parser.add_argument(
         "--dog-camera-pitch",
@@ -521,6 +534,17 @@ def _parse_args() -> argparse.Namespace:
         parser.error("--lunar-overview captures a single scene")
     if args.apollo_dog_view and args.lunar_overview:
         parser.error("--apollo-dog-view requires --calibration")
+    if args.apollo_liftoff_s is not None:
+        if not args.apollo_dog_view or not args.dynamic_frames:
+            parser.error(
+                "--apollo-liftoff-s requires --apollo-dog-view and --dynamic-frames"
+            )
+        if not 0 <= args.apollo_liftoff_s < (args.dynamic_frames - 1) / args.fps:
+            parser.error(
+                "--apollo-liftoff-s must be nonnegative and precede the last frame"
+            )
+    if not 0 <= args.apollo_dust_strength <= 3:
+        parser.error("--apollo-dust-strength must be between 0 and 3")
     if not args.apollo_dog_view and (
         args.dog_camera_pitch is not None or args.dog_camera_hfov is not None
     ):
@@ -705,16 +729,36 @@ def _previous_capture_files(output: Path) -> set[Path]:
                 if _DOG_VIEW_FILE.fullmatch(path.name)
                 and (path.is_file() or path.is_symlink())
             )
-        # Only remove videos named by an earlier capture. Keep user-encoded MP4s.
+        # Preserve custom launch images and videos absent from the old manifest.
         manifest = folder / "manifest.json"
         if manifest.is_file() and not manifest.is_symlink():
             try:
                 metadata = json.loads(manifest.read_text(encoding="utf-8"))
             except (ValueError, OSError):
                 continue
-            videos = metadata.get("videos") if isinstance(metadata, dict) else None
+            if not isinstance(metadata, dict):
+                continue
+            launch = folder / "launch_view"
+            samples = metadata.get("samples")
+            if (
+                isinstance(samples, list)
+                and launch.is_dir()
+                and not launch.is_symlink()
+            ):
+                for sample in samples:
+                    if not isinstance(sample, dict):
+                        continue
+                    for key in ("launch_view_pose", "launch_view_image"):
+                        name = sample.get(key)
+                        if isinstance(name, str) and re.fullmatch(
+                            r"launch_view/frame_[0-9]{6,}\.(png|pose\.json)", name
+                        ):
+                            path = folder / name
+                            if path.is_file() or path.is_symlink():
+                                files.add(path.relative_to(output))
+            videos = metadata.get("videos")
             if isinstance(videos, dict):
-                for view in ("fixed_view", "dog_view"):
+                for view in ("fixed_view", "dog_view", "launch_view"):
                     path = folder / f"{view}.mp4"
                     if videos.get(view) == path.name and (
                         path.is_file() or path.is_symlink()
@@ -755,12 +799,15 @@ def _replace_capture(
     for path in rendered:
         target = output / path
         if (
-            path.name in ("fixed_view.mp4", "dog_view.mp4")
+            (
+                path.name in ("fixed_view.mp4", "dog_view.mp4", "launch_view.mp4")
+                or path.parent.name == "launch_view"
+            )
             and path not in previous
             and (target.exists() or target.is_symlink())
         ):
             raise FileExistsError(
-                f"An existing video is not listed in the previous capture manifest: {target}"
+                f"An existing file is not listed in the previous capture manifest: {target}"
             )
         if not target.is_symlink() and target.is_dir():
             raise ValueError(
@@ -1036,6 +1083,8 @@ def _run_collection(
                         render_scale=args.render_scale,
                         surface_detail=surface_detail,
                         apollo_dog_view=args.apollo_dog_view,
+                        apollo_liftoff_s=args.apollo_liftoff_s,
+                        apollo_dust_strength=args.apollo_dust_strength,
                         dog_camera_pitch_deg=args.dog_camera_pitch,
                         dog_camera_hfov_deg=args.dog_camera_hfov,
                         preview=args.preview,

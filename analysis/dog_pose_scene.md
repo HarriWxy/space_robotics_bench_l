@@ -14,6 +14,31 @@ python collect_dog_pose_dataset.py
 
 输出保存在 `logs/dog_pose/ce4_{timestamp}/`。着陆器的 PNG 和位姿在根目录，机器狗的在 `dog_view/`。两路动态视频是 `fixed_view.mp4` 和 `dog_view.mp4`。可从 `manifest.json` 查看每帧太阳角度、光强、标签路径和实际使用的地形参数。
 
+## Apollo 上升级起飞
+
+保持默认的动态采集和 `apollo_dog_view: true`，用下面的命令在第 16 秒点火。按默认 12 FPS 计算，帧号从 0 开始，第 192 帧解锁。降低 `motion_speed` 只会减慢机器狗。起飞时间始终按视频秒数计算，必须早于最后一帧。省略起飞参数并保留 `apollo_liftoff_s: null` 即可恢复双机位。
+
+```bash
+python collect_dog_pose_dataset.py --apollo-liftoff-s 16 --render-scale 1 --warmup 8
+```
+
+- 加 `--preview` 在 SRB 窗口循环跟拍。预览会按时钟跳帧，正式采集逐帧保存。
+- 保留原有固定机位和狗载相机。第三台相机在月面固定位置转动跟随上升级，输出 `launch_view/` 和 `launch_view.mp4`。原固定机位朝向机器狗，观看分离时优先打开跟拍视频。
+- `manifest.json` 的 `apollo_lander.liftoff` 记录模型参数，`samples[].apollo_ascent` 记录每帧的质量、推力、位置、姿态、喷口和粒子数。三路 `.pose.json` 还各有 `apollo_ascent.T_camera_ascent`。齐次矩阵按列向量计算，`T_camera_ascent = T_camera_world @ T_world_ascent`。上升级沿用整器装配原点，实际质心高度看 `com_world_m`。
+- `--apollo-dust-strength` 取 0～3，默认 1，设为 0 可单独关闭月尘和隔热碎片。喷流以喷口微光和绕过下降级的估算动量通量表现，驱动月尘向外抛射。粒子按月球重力飞行，首次触地后消失。粒径、抛射量和喷流压力均为视觉近似，未做流体或土壤侵蚀标定。
+
+采集时在 USD 会话层拆分原始模型。下降级留在原地，上升级按月面初始坡度释放。用 120 Hz 牛顿–欧拉积分计算变质量六自由度运动，1 秒后姿控力矩开始扶正，按各帧时间取样回放。起飞质量约 4,988 kg，主推力约 15.57 kN，比冲 310 秒，参考 NASA 的 [Apollo 17 任务质量表](https://www.nasa.gov/wp-content/uploads/static/history/SP-4029/Apollo_18-37_Selected_Mission_Weights.htm) 和 [推进系统资料](https://www.nasa.gov/wp-content/uploads/2023/04/sp-4545.pdf#page=174)。质心、惯量和姿控力矩为估算值。当前只模拟近月面上升段，采集时没有与机器狗的双向刚体碰撞或入轨制导。
+
+要在独立的 PhysX 场景测试级间约束，运行 `python -m analysis.prepare_apollo_lander --output logs/dog_pose/apollo_liftoff.usdz`，请使用新文件名。包内含运动学下降级、动态上升级和简化碰撞体。启动时由宿主关闭 `/root/base/InterstageJoint`，在 `AscentStage/NozzleExit` 沿上升级局部 +Z 施力。USDZ 本身不包含控制程序。正常采集无需提前导出。
+
+如果本机的 Newton 1.9 在加载 Isaac Lab 时报告缺少 `Clamping`，可用项目锁定的 1.6.1 单独运行采集，无需更改训练环境。以下首条命令仅在本地目录尚未准备好时执行一次。
+
+```bash
+python -m pip install --no-deps --target .cache/dogpose_newton161 newton==1.6.1
+PYTHONPATH="$PWD/.cache/dogpose_newton161${PYTHONPATH:+:$PYTHONPATH}" \
+  python collect_dog_pose_dataset.py --apollo-liftoff-s 16 --render-scale 1 --warmup 8
+```
+
 ## 先选要改变的效果
 
 下表的 `ground.` 表示 YAML 中的 `scene.ground.`。普通区域与碎石带的密度、颗粒强度、几何强度和大型坑开关都在文件上半部分的顶层。

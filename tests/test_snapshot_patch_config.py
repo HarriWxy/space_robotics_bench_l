@@ -87,6 +87,37 @@ def test_static_fixed_view_ignores_inactive_preset_controls(tmp_path, parse_cli)
     assert not args.apollo_dog_view and not args.reference_surface
 
 
+def test_liftoff_requires_a_paired_sequence_with_post_launch_samples(
+    tmp_path, parse_cli
+):
+    (tmp_path / "capture.yaml").write_text(
+        "calibration: camera.json\noutput: run\napollo_dog_view: true\n"
+        "dynamic_frames: 25\nfps: 12\napollo_liftoff_s: 1.5\n"
+    )
+    parent = parse_cli("--apollo-liftoff-s", "0", "--apollo-dust-strength", "0")
+    worker = parse_cli(
+        *_worker_options(parent.capture_argv),
+        "--worker-frame-range",
+        "12",
+        "25",
+        "--output",
+        str(tmp_path / "worker"),
+    )
+    assert worker.apollo_liftoff_s == 0 and worker.apollo_dust_strength == 0
+    with pytest.raises(SystemExit):
+        parse_cli("--apollo-liftoff-s", "2")
+    with pytest.raises(SystemExit):
+        parse_cli("--apollo-dust-strength", "-1")
+    with pytest.raises(SystemExit):
+        parse_cli(
+            "--calibration",
+            str(tmp_path / "camera.json"),
+            "--check-config",
+            "--apollo-liftoff-s",
+            "0",
+        )
+
+
 def test_workers_keep_parent_preset_after_file_changes(tmp_path, parse_cli):
     config = tmp_path / "custom.yaml"
     config.write_text(
@@ -295,3 +326,27 @@ def test_bad_patch_selection_fails_before_capture(capture, capsys, data, message
         parse("--preview", "--reference-surface")
     assert error.value.code == 2
     assert message in capsys.readouterr().err.split("error: ")[-1]
+
+
+def test_replace_capture_preserves_unlisted_launch_files(tmp_path):
+    previous = tmp_path / "previous"
+    images = previous / "launch_view"
+    images.mkdir(parents=True)
+    (images / "frame_000001.png").write_bytes(b"capture")
+    (images / "frame_000002.png").write_bytes(b"custom")
+    (previous / "launch_view.mp4").write_bytes(b"user edit")
+    (previous / "manifest.json").write_text(
+        json.dumps({"samples": [{"launch_view_image": "launch_view/frame_000001.png"}]})
+    )
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (staging / "launch_view.mp4").write_bytes(b"new")
+    with pytest.raises(FileExistsError):
+        collector._replace_capture(staging, previous, None)
+    assert (images / "frame_000001.png").is_file()
+    (staging / "launch_view.mp4").unlink()
+    (staging / "manifest.json").write_text("{}")
+    collector._replace_capture(staging, previous, None)
+    assert not (images / "frame_000001.png").exists()
+    assert (images / "frame_000002.png").read_bytes() == b"custom"
+    assert (previous / "launch_view.mp4").read_bytes() == b"user edit"

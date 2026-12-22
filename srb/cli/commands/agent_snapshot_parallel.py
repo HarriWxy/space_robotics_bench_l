@@ -120,6 +120,9 @@ def _merge_group(args, shards, group: Path, output: Path) -> None:
     target.mkdir(parents=True, exist_ok=True)
     if args.apollo_dog_view:
         (target / "dog_view").mkdir()
+    liftoff = getattr(args, "apollo_liftoff_s", None) is not None
+    if liftoff:
+        (target / "launch_view").mkdir()
     metadata = None
     samples = []
     for gpu, start, stop, directory in shards:
@@ -145,6 +148,9 @@ def _merge_group(args, shards, group: Path, output: Path) -> None:
             if args.apollo_dog_view:
                 names["dog_view_image"] = f"dog_view/{stem}.png"
                 names["dog_view_pose"] = f"dog_view/{stem}.pose.json"
+            if liftoff:
+                names["launch_view_image"] = f"launch_view/{stem}.png"
+                names["launch_view_pose"] = f"launch_view/{stem}.pose.json"
             if sample["time_s"] != index / args.fps:
                 raise ValueError(f"GPU {gpu}: wrong timestamp for {stem}")
             for key, name in names.items():
@@ -167,6 +173,23 @@ def _merge_group(args, shards, group: Path, output: Path) -> None:
                     != dog["robots"][0]["T_world_root"]
                 ):
                     raise ValueError(f"GPU {gpu}: camera labels disagree for {stem}")
+                if liftoff:
+                    launch = json.loads(
+                        (source / names["launch_view_pose"]).read_text(encoding="utf-8")
+                    )
+                    for view in (fixed, dog, launch):
+                        state = view["apollo_ascent"]
+                        state.pop("T_camera_ascent")
+                        if (
+                            state != sample["apollo_ascent"]
+                            or state["time_s"] != sample["time_s"]
+                            or view["image"] != names["image"]
+                            or view["robots"][0]["T_world_root"]
+                            != fixed["robots"][0]["T_world_root"]
+                        ):
+                            raise ValueError(
+                                f"GPU {gpu}: launch labels disagree for {stem}"
+                            )
             for name in names.values():
                 (source / name).rename(target / name)
         samples.extend(batch)
