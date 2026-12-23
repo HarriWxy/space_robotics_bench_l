@@ -13,6 +13,17 @@ cd ../isaaclab
 git pull --ff-only origin release/3.0.0
 ```
 
+```bash
+conda activate srb
+cd /root/isaaclab
+
+# 在仓库根目录导出，确保本地 editable 包的相对路径正确
+lockfile=$(mktemp "$PWD/pylock.srb-XXXXXX.toml") &&
+uv export --locked --format pylock.toml --extra isaacsim -o "$lockfile" &&
+  uv pip install --python "$CONDA_PREFIX/bin/python" -r "$lockfile" &&
+  rm -- "$lockfile"
+```
+
 
 原因是启动前未加载 ROS Jazzy 环境。在新终端执行：
 

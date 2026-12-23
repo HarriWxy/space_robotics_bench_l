@@ -59,8 +59,9 @@ class RaphShovel(ActivePayload):
         actuators={
             "driver": ImplicitActuatorCfg(
                 joint_names_expr=[JOINT_NAME],
-                velocity_limit_sim=JOINT_VELOCITY_MAX_M_S,
-                effort_limit_sim=100.0,
+                joint_velocity_limit=JOINT_VELOCITY_MAX_M_S,
+                actuator_velocity_limit=JOINT_VELOCITY_MAX_M_S,
+                joint_effort_limit=100.0,
                 stiffness=0.0,
                 damping=500.0,
             ),

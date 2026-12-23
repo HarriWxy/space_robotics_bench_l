@@ -60,8 +60,9 @@ class Husky(WheeledRobot):
         actuators={
             "wheel_joints": ImplicitActuatorCfg(
                 joint_names_expr=["wheel_joint_.*"],
-                effort_limit_sim=250.0,
-                velocity_limit_sim=6.28,
+                joint_effort_limit=250.0,
+                joint_velocity_limit=6.28,
+                actuator_velocity_limit=6.28,
                 stiffness=0.0,
                 damping=2000.0,
             ),

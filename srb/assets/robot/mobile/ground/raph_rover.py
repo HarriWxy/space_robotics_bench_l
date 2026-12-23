@@ -58,15 +58,17 @@ class RaphRover(WheeledRobot):
         actuators={
             "drive": ImplicitActuatorCfg(
                 joint_names_expr=["drive_joint_.*"],
-                effort_limit_sim=80.0,
-                velocity_limit_sim=30.0,
+                joint_effort_limit=80.0,
+                joint_velocity_limit=30.0,
+                actuator_velocity_limit=30.0,
                 stiffness=0.0,
                 damping=500.0,
             ),
             "steer": ImplicitActuatorCfg(
                 joint_names_expr=["steer_joint_.*"],
-                velocity_limit_sim=2.0,
-                effort_limit_sim=500.0,
+                joint_velocity_limit=2.0,
+                actuator_velocity_limit=2.0,
+                joint_effort_limit=500.0,
                 damping=50.0,
                 stiffness=400.0,
             ),

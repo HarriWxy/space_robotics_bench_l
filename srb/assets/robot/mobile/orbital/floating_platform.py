@@ -193,8 +193,9 @@ class FloatingPlatform(OrbitalRobot):
         actuators={
             "reaction_wheel": ImplicitActuatorCfg(
                 joint_names_expr=["rw_revolute_joint"],
-                effort_limit_sim=1.0,
-                velocity_limit_sim=100.0,
+                joint_effort_limit=1.0,
+                joint_velocity_limit=100.0,
+                actuator_velocity_limit=100.0,
                 stiffness=0.0,
                 damping=0.0,
             ),

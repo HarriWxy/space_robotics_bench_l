@@ -180,8 +180,9 @@ class KinovaJ2n7s(SerialManipulator):
         actuators={
             "arm": ImplicitActuatorCfg(
                 joint_names_expr=["j2n7s_joint_[1-7]"],
-                velocity_limit_sim=100.0,
-                effort_limit_sim={
+                joint_velocity_limit=100.0,
+                actuator_velocity_limit=100.0,
+                joint_effort_limit={
                     "j2n7s_joint_[1-2]": 80.0,
                     "j2n7s_joint_[3-4]": 40.0,
                     "j2n7s_joint_[5-7]": 20.0,

@@ -54,15 +54,17 @@ class Cadre(WheeledRobot):
         actuators={
             "wheel_joints": ImplicitActuatorCfg(
                 joint_names_expr=["wheel_joint_.*"],
-                effort_limit_sim=250.0,
-                velocity_limit_sim=6.28,
+                joint_effort_limit=250.0,
+                joint_velocity_limit=6.28,
+                actuator_velocity_limit=6.28,
                 stiffness=0.0,
                 damping=2000.0,
             ),
             "suspension_joints": ImplicitActuatorCfg(
                 joint_names_expr=["suspension_joint.*"],
-                velocity_limit_sim=0.25,
-                effort_limit_sim=500.0,
+                joint_velocity_limit=0.25,
+                actuator_velocity_limit=0.25,
+                joint_effort_limit=500.0,
                 damping=5.0,
                 stiffness=400.0,
             ),

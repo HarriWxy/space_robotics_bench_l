@@ -88,13 +88,13 @@ class LevionArms(MultiManipulator):
         actuators={
             "left_arm": ImplicitActuatorCfg(
                 joint_names_expr=["left_shoulder_joint", "left_elbow_joint"],
-                effort_limit_sim=15.0,
+                joint_effort_limit=15.0,
                 stiffness=400.0,
                 damping=80.0,
             ),
             "right_arm": ImplicitActuatorCfg(
                 joint_names_expr=["right_shoulder_joint", "right_elbow_joint"],
-                effort_limit_sim=15.0,
+                joint_effort_limit=15.0,
                 stiffness=400.0,
                 damping=80.0,
             ),

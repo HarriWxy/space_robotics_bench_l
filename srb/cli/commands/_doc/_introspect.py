@@ -388,10 +388,22 @@ def _extract_actuators(cls: type) -> list[ActuatorInfo]:
                 group_name=group_name,
                 joint_names_expr=list(getattr(act_cfg, "joint_names_expr", [])),
                 effort_limit=_scalar_or_none(
-                    _first_set(act_cfg, "effort_limit_sim", "effort_limit")
+                    _first_set(
+                        act_cfg,
+                        "joint_effort_limit",
+                        "effort_limit_sim",
+                        "actuator_effort_limit",
+                        "effort_limit",
+                    )
                 ),
                 velocity_limit=_scalar_or_none(
-                    _first_set(act_cfg, "velocity_limit_sim", "velocity_limit")
+                    _first_set(
+                        act_cfg,
+                        "joint_velocity_limit",
+                        "velocity_limit_sim",
+                        "actuator_velocity_limit",
+                        "velocity_limit",
+                    )
                 ),
                 stiffness=_scalar_or_none(getattr(act_cfg, "stiffness", None)),
                 damping=_scalar_or_none(getattr(act_cfg, "damping", None)),

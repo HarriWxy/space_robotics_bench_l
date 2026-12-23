@@ -128,15 +128,17 @@ class ZeroglabArms(MultiManipulator):
         actuators={
             "rail": ImplicitActuatorCfg(
                 joint_names_expr=["rail_joint"],
-                velocity_limit_sim=0.2,
-                effort_limit_sim=400.0,
+                joint_velocity_limit=0.2,
+                actuator_velocity_limit=0.2,
+                joint_effort_limit=400.0,
                 stiffness=3000.0,
                 damping=2500.0,
             ),
             "arm": ImplicitActuatorCfg(
                 joint_names_expr=[".*shoulder.*", ".*elbow.*", ".*wrist.*"],
-                velocity_limit_sim=100.0,
-                effort_limit_sim=87.0,
+                joint_velocity_limit=100.0,
+                actuator_velocity_limit=100.0,
+                joint_effort_limit=87.0,
                 stiffness=800.0,
                 damping=40.0,
             ),
