@@ -30,7 +30,9 @@ from srb.cli.commands.agent_snapshot_surface import (
     _add_prominent_craters,
     _add_soil_hollows,
     _bind_detail_normal,
+    _grid_to_texels,
     _split_ground_relief,
+    _stamp_craters,
     _write_distant_detail,
 )
 
@@ -98,6 +100,57 @@ def test_fine_height_residual_and_normal_correction_are_local():
     for after, before in zip(corrected, slopes, strict=True):
         np.testing.assert_array_equal(after[:44], before[:44])
         assert not np.array_equal(after, before)
+
+
+def test_crater_material_follows_excavation_and_skips_rejected_landmarks():
+    patch = _survey(3.1, -3.2)
+    ground = GroundSettings(craters=((0, 0, 1, 0.35, 0), (3, -3, 1, 0.3, 0)))
+    args = ((-6, -6), (6, 6), [patch], 1, ground)
+    grid = np.zeros((97, 97), np.float32)
+    deposits = np.zeros_like(grid)
+    placed = _add_prominent_craters(grid, *args, deposits=deposits)
+    assert len(placed) == 1
+    assert deposits[48, 48] < -0.9 and deposits[48, 56] > 0.7
+    assert not deposits[60:, 60:].any()
+    # Each vertex lies between two texel centres, including the north/south axis.
+    texels = _grid_to_texels(deposits, 192)
+    assert texels[95, 95] == pytest.approx(
+        0.5625 * deposits[48, 48]
+        + 0.1875 * (deposits[48, 47] + deposits[47, 48])
+        + 0.0625 * deposits[47, 47]
+    )
+    baseline = np.zeros_like(grid)
+    _add_soil_hollows(baseline, *args)
+    grid.fill(0)
+    deposits.fill(0)
+    _add_soil_hollows(grid, *args, deposits=deposits)
+    np.testing.assert_array_equal(grid, baseline)
+    assert deposits.min() < -0.1 and deposits.max() > 0.1
+
+
+def test_impact_materials_do_not_resample_craters_or_gravel():
+    def stamp(enabled):
+        relief = np.zeros((256, 256), np.float32)
+        colour, gravel = relief.copy(), relief.copy()
+        deposits = relief.copy() if enabled else None
+        rng = np.random.default_rng(42)
+        _stamp_craters(
+            relief,
+            colour,
+            gravel,
+            rng,
+            0.02,
+            np.array([0.5, 0.35, 0.43]),
+            degraded=True,
+            deposits=deposits,
+        )
+        if enabled:
+            assert deposits[np.unravel_index(relief.argmin(), relief.shape)] < 0
+            assert deposits[np.unravel_index(gravel.argmax(), gravel.shape)] > 0
+        return relief, colour, gravel, rng.random()
+
+    for original, enabled in zip(stamp(False), stamp(True), strict=True):
+        np.testing.assert_array_equal(original, enabled)
 
 
 def test_local_mesh_keeps_chip_xy_and_matches_triangle_heights():
@@ -400,6 +453,8 @@ def test_surface_key_tracks_optical_and_local_geometry_inputs(tmp_path, monkeypa
     assert key(station=StationSettings(height_m=8.0)) != baseline
     assert key(GroundSettings(patch_grid_spacing_m=0.0625)) != baseline
     assert key(GroundSettings(patch_blend_m=0.65)) != baseline
+    assert key(GroundSettings(crater_material_strength=0.8)) != baseline
+    assert key(GroundSettings(soil_variation_strength=0.4)) != baseline
     assert key(GroundSettings(distant_detail_strength=0.75)) != baseline
     assert key(GroundSettings(mid_detail_strength=0.8)) != baseline
     assert key(GroundSettings(mid_relief_strength=0.8)) != baseline

@@ -15,6 +15,8 @@ from tempfile import TemporaryDirectory
 from srb.cli.commands.agent_snapshot_render import snapshot_history_frames
 from srb.cli.commands.agent_snapshot_settings import PatchInput
 
+_STATION_VIEWS = ("panorama", "bev")
+
 
 def _frame_boundaries(count: int, workers: int, warmup: int) -> list[int]:
     # Every later worker replays history. Give the first worker that many
@@ -34,11 +36,16 @@ def _worker_options(
     parser.add_argument("--output")
     parser.add_argument("--device")
     parser.add_argument("--overwrite", action="store_true")
+    # An unknown --scene=... containing JSON spaces is otherwise consumed as
+    # another GPU number when it immediately follows --parallel-gpus.
+    parser.add_argument("--scene")
     if patch_manifest is not None:
         parser.add_argument("--ground-patch-config")
         parser.add_argument("--measured-ground-patch", action="append")
         parser.add_argument("--no-measured-ground", action="store_true")
-    _, worker_options = parser.parse_known_args(argv)
+    parsed, worker_options = parser.parse_known_args(argv)
+    if parsed.scene is not None:
+        worker_options.append(f"--scene={parsed.scene}")
     if patch_manifest is not None:
         # Freeze resolved paths and colour overrides even for an empty selection.
         # The normal YAML can change while the GPU workers are starting up.
@@ -115,20 +122,60 @@ def _run_workers(shards, options: list[str]) -> None:
             signal.signal(signal.SIGTERM, previous)
 
 
+def _merge_station_mask(source: Path, target: Path, view: str, geometry: dict) -> None:
+    """Stage the first worker's mask and compare subsequent workers pixel by pixel."""
+    from PIL import Image
+
+    name = f"{view}/valid.png"
+    path = source / name
+    if geometry.get("valid_mask") != name or not path.is_file():
+        raise ValueError(f"Missing or misnamed validity mask at {path}")
+    previous = target / name
+    with Image.open(path) as mask:
+        if (
+            mask.format != "PNG"
+            or mask.mode != "L"
+            or mask.size != (geometry["width"], geometry["height"])
+            or any(mask.histogram()[1:255])
+        ):
+            raise ValueError(
+                f"Expected a binary grayscale PNG mask matching {view} at {path}"
+            )
+        if previous.exists():
+            with Image.open(previous) as reference:
+                if mask.tobytes() != reference.tobytes():
+                    raise ValueError(f"Validity masks disagree at {path}")
+            return
+    path.rename(previous)
+
+
 def _merge_group(args, shards, group: Path, output: Path) -> None:
     target = output / group
     target.mkdir(parents=True, exist_ok=True)
+    views = []
+    if getattr(args, "station_panorama", False):
+        views.extend(_STATION_VIEWS)
     if args.apollo_dog_view:
-        (target / "dog_view").mkdir()
+        views.append("dog_view")
     liftoff = getattr(args, "apollo_liftoff_s", None) is not None
     if liftoff:
-        (target / "launch_view").mkdir()
+        views.append("launch_view")
+    pose_keys = ["pose"]
+    for view in views:
+        (target / view).mkdir()
+        pose_keys.append(f"{view}_pose")
     metadata = None
     samples = []
     for gpu, start, stop, directory in shards:
         source = directory / group
         manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
         batch = manifest.pop("samples")
+        for view in _STATION_VIEWS:
+            key = f"station_{view}"
+            if (view in views) != (key in manifest):
+                raise ValueError(f"GPU {gpu}: unexpected {view} settings in {source}")
+            if view in views:
+                _merge_station_mask(source, target, view, manifest[key])
         if len(batch) != stop - start:
             raise ValueError(f"GPU {gpu}: expected {stop - start} samples in {source}")
         if metadata is None:
@@ -145,12 +192,9 @@ def _merge_group(args, shards, group: Path, output: Path) -> None:
             names = {"image": f"{stem}.png", "pose": f"{stem}.pose.json"}
             if args.export_skeleton:
                 names["skeleton"] = f"{stem}.skeleton.png"
-            if args.apollo_dog_view:
-                names["dog_view_image"] = f"dog_view/{stem}.png"
-                names["dog_view_pose"] = f"dog_view/{stem}.pose.json"
-            if liftoff:
-                names["launch_view_image"] = f"launch_view/{stem}.png"
-                names["launch_view_pose"] = f"launch_view/{stem}.pose.json"
+            for view in views:
+                names[f"{view}_image"] = f"{view}/{stem}.png"
+                names[f"{view}_pose"] = f"{view}/{stem}.pose.json"
             if sample["time_s"] != index / args.fps:
                 raise ValueError(f"GPU {gpu}: wrong timestamp for {stem}")
             for key, name in names.items():
@@ -161,31 +205,34 @@ def _merge_group(args, shards, group: Path, output: Path) -> None:
                     or not path.stat().st_size
                 ):
                     raise ValueError(f"GPU {gpu}: invalid {key} for {stem} in {source}")
-            if args.apollo_dog_view:
-                fixed, dog = (
-                    json.loads((source / names[key]).read_text(encoding="utf-8"))
-                    for key in ("pose", "dog_view_pose")
-                )
-                if (
-                    fixed["image"] != names["image"]
-                    or dog["image"] != names["image"]
-                    or fixed["robots"][0]["T_world_root"]
-                    != dog["robots"][0]["T_world_root"]
-                ):
-                    raise ValueError(f"GPU {gpu}: camera labels disagree for {stem}")
-                if liftoff:
-                    launch = json.loads(
-                        (source / names["launch_view_pose"]).read_text(encoding="utf-8")
-                    )
-                    for view in (fixed, dog, launch):
-                        state = view["apollo_ascent"]
+            if views:
+                labels = {
+                    key: json.loads((source / names[key]).read_text(encoding="utf-8"))
+                    for key in pose_keys
+                }
+                root_pose = labels["pose"]["robots"][0]["T_world_root"]
+                for key, label in labels.items():
+                    if (
+                        label["image"] != names["image"]
+                        or label["robots"][0]["T_world_root"] != root_pose
+                    ):
+                        raise ValueError(
+                            f"GPU {gpu}: camera labels disagree for {stem}"
+                        )
+                    view = key.removesuffix("_pose")
+                    if view in _STATION_VIEWS and any(
+                        label.get(field) != manifest[f"station_{view}"][field]
+                        for field in ("projection", "width", "height")
+                    ):
+                        raise ValueError(
+                            f"GPU {gpu}: {view} settings disagree for {stem}"
+                        )
+                    if liftoff:
+                        state = label["apollo_ascent"]
                         state.pop("T_camera_ascent")
                         if (
                             state != sample["apollo_ascent"]
                             or state["time_s"] != sample["time_s"]
-                            or view["image"] != names["image"]
-                            or view["robots"][0]["T_world_root"]
-                            != fixed["robots"][0]["T_world_root"]
                         ):
                             raise ValueError(
                                 f"GPU {gpu}: launch labels disagree for {stem}"
@@ -195,7 +242,7 @@ def _merge_group(args, shards, group: Path, output: Path) -> None:
         samples.extend(batch)
 
     metadata["samples"] = samples
-    if args.apollo_dog_view:
+    if views:
         from srb.cli.commands.agent_snapshot_video import encode_paired_videos
 
         metadata["videos"] = encode_paired_videos(target, args.fps, samples)

@@ -46,8 +46,9 @@ def snapshot_pose_json(
     image_name: str,
     image_shape: tuple[int, int],
     camera_from_world: np.ndarray,
-    intrinsics: np.ndarray,
+    intrinsics: np.ndarray | None = None,
     *,
+    panorama: dict | None = None,
     distortion: tuple[float, float, float, float, float] | None = None,
     apollo_ascent: dict | None = None,
 ) -> str:
@@ -77,6 +78,14 @@ def snapshot_pose_json(
         for env_id, pose in enumerate(root_pose.tolist())
     ]
 
+    if panorama is not None:
+        if intrinsics is not None or distortion is not None:
+            raise ValueError("A panorama cannot use a pinhole camera model.")
+        projection = panorama
+    elif intrinsics is not None:
+        projection = {"K": intrinsics.tolist()}
+    else:
+        raise ValueError("A perspective snapshot requires camera intrinsics.")
     record = {
         "image": image_name,
         "width": width,
@@ -84,7 +93,7 @@ def snapshot_pose_json(
         "camera_axes": "x right, y down, z forward",
         "image_origin": "top-left corner, first pixel center at (0.5, 0.5)",
         "translation_unit": "m",
-        "K": intrinsics.tolist(),
+        **projection,
         "T_camera_world": camera_from_world.tolist(),
         "robots": robots,
     }

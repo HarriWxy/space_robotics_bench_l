@@ -90,6 +90,16 @@ class StationSettings(_Settings):
     lander_offset_m: Nonnegative = 3.9
 
 
+class PanoramaSettings(_Settings):
+    """Three co-located pinhole cameras and their square ground-plane map."""
+
+    horizontal_fov_deg: Annotated[float, Field(gt=0, lt=180)] = 120.0
+    vertical_fov_deg: Annotated[float, Field(gt=0, lt=180)] = 70.0
+    pitch_up_deg: Annotated[float, Field(ge=-90, le=90)] = -55.0
+    bev_size_m: Positive = 20.0
+    bev_resolution_px: Annotated[int, Field(ge=2, le=8192)] = 1024
+
+
 class RockSettings(_Settings):
     """Larger Apollo scans placed after the terrain is loaded."""
 
@@ -170,6 +180,8 @@ class GroundSettings(_Settings):
     small_impacts_per_m2: Nonnegative = 0.43
     soil_pits_per_m2: Nonnegative = 4.5
     soil_hollows_per_m2: Nonnegative = 0.045
+    crater_material_strength: Fraction = 0.0
+    soil_variation_strength: Fraction = 0.0
     grid_spacing_m: Annotated[float, Field(ge=0.03125, le=1)] = 0.125
     patch_grid_spacing_m: Annotated[float, Field(ge=0.03125, le=1)] | None = None
     patch_blend_m: Nonnegative = 0.0
@@ -194,6 +206,7 @@ class CaptureScene(_Settings):
     ground: GroundSettings = GroundSettings()
     rocks: RockSettings = RockSettings()
     station: StationSettings = StationSettings()
+    panorama: PanoramaSettings = PanoramaSettings()
     sun: SunSettings = SunSettings()
 
 

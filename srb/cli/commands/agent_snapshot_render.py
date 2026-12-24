@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
     from srb._typing import AnyEnv
     from srb.cli.commands.agent_snapshot_calibration import SnapshotCalibration
+    from srb.cli.commands.agent_snapshot_panorama import StationPanorama
     from srb.cli.commands.agent_snapshot_reprojection import SnapshotReprojection
 
 
@@ -66,8 +67,7 @@ def dog_front_camera(
     horizontal_fov_deg: float = DOG_HORIZONTAL_FOV_DEG,
 ):
     """Mount a pinhole camera at the asset's front optical center."""
-    import omni.usd
-    from pxr import Gf, UsdGeom
+    from pxr import Gf
 
     from srb.cli.commands.agent_snapshot_mount import resolve_snapshot_mount
 
@@ -78,6 +78,15 @@ def dog_front_camera(
             Gf.Rotation(Gf.Vec3d(1.0, 0.0, 0.0), pitch_deg)
         )
         transform = tilt * transform
+    with _pinhole_camera(stage, path, transform, aspect, horizontal_fov_deg) as camera:
+        yield camera
+
+
+@contextmanager
+def _pinhole_camera(stage, path, transform, aspect: float, horizontal_fov_deg: float):
+    import omni.usd
+    from pxr import Gf, UsdGeom
+
     path = omni.usd.get_stage_next_free_path(stage, path, False)
     camera = UsdGeom.Camera.Define(stage, path)
     try:
@@ -89,6 +98,38 @@ def dog_front_camera(
         yield path
     finally:
         stage.RemovePrim(path)
+
+
+@contextmanager
+def panorama_cameras(sim_app, stage, panorama: StationPanorama):
+    """Keep all three products active for the same Kit updates as the fixed view."""
+    from contextlib import ExitStack
+
+    import numpy as np
+    from pxr import Gf
+
+    with ExitStack() as stack:
+        views = []
+        for i, pose in enumerate(panorama.sources):
+            # USD uses row vectors, +Y up, -Z forward.
+            transform = np.linalg.inv(np.diag([1, -1, -1, 1]) @ pose).T
+            path = stack.enter_context(
+                _pinhole_camera(
+                    stage,
+                    f"/World/StationPanorama{i}",
+                    Gf.Matrix4d(*transform.ravel().tolist()),
+                    panorama.render_aspect,
+                    panorama.horizontal_fov_deg,
+                )
+            )
+            views.append(
+                stack.enter_context(
+                    snapshot_annotators(
+                        sim_app, path, panorama.render_size, camera_params=True
+                    )
+                )
+            )
+        yield views
 
 
 @contextmanager
@@ -124,6 +165,71 @@ def snapshot_annotators(sim_app, camera_path: str, resolution, *, camera_params:
                 logging.debug("Snapshot render product cleanup failed: %s", exc)
 
 
+def _read_rgb(annotator):
+    import numpy as np
+
+    frame = annotator.get_data()
+    if frame is None or getattr(frame, "size", 0) == 0:
+        raise RuntimeError(
+            "RGB annotator returned no data — snapshot capture needs "
+            "--enable_cameras (camera rendering active)."
+        )
+    return np.asarray(frame)
+
+
+def save_station_panorama(
+    scene,
+    output: Path,
+    panorama: StationPanorama,
+    views,
+    *,
+    save_masks: bool,
+    apollo_ascent: dict | None,
+    writer: SnapshotWriter | None,
+) -> None:
+    """Sample the frozen renders before Replicator reuses any input buffers."""
+    from PIL import Image
+
+    from srb.cli.commands.agent_snapshot_pose import (
+        snapshot_camera_calibration,
+        snapshot_pose_json,
+    )
+
+    frames, calibrations = [], []
+    for rgb, camera in views:
+        frame = _read_rgb(rgb)
+        frames.append(frame)
+        calibrations.append(
+            snapshot_camera_calibration(camera.get_data(), frame.shape[:2])
+        )
+    for view, geometry, transform in (
+        ("panorama", panorama.metadata, panorama.camera_from_world),
+        ("bev", panorama.bev, panorama.bev_from_world),
+    ):
+        stitched = panorama.stitch(frames, calibrations, view=view)
+        path = output.parent / view / output.name
+        if save_masks:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(panorama.valid_mask(view)).save(
+                output.parent / geometry["valid_mask"]
+            )
+        pose = snapshot_pose_json(
+            scene,
+            path.name,
+            stitched.shape[:2],
+            transform,
+            panorama={**geometry, "valid_mask": "valid.png"},
+            apollo_ascent=apollo_ascent,
+        )
+        write = partial(
+            _write_snapshot_files, path, Image.fromarray(stitched), pose, None, None
+        )
+        if writer is None:
+            write()
+        else:
+            writer.submit(write)
+
+
 def save_snapshot_view(
     scene,
     output: Path,
@@ -147,13 +253,7 @@ def save_snapshot_view(
     )
 
     rgb_annot, camera_annot = annotators
-    frame = rgb_annot.get_data()
-    if frame is None or getattr(frame, "size", 0) == 0:
-        raise RuntimeError(
-            "RGB annotator returned no data — snapshot capture needs "
-            "--enable_cameras (camera rendering active)."
-        )
-    source = np.asarray(frame)
+    source = _read_rgb(rgb_annot)
     rgb = source
     if rgb.ndim == 3 and rgb.shape[-1] >= 3:
         rgb = rgb[..., :3]

@@ -24,6 +24,7 @@ from srb.utils.redaction import redact_secret_arguments
 
 if TYPE_CHECKING:
     from srb.cli.commands.agent_snapshot_calibration import SnapshotCalibration
+    from srb.cli.commands.agent_snapshot_settings import PanoramaSettings
     from srb.core.env.runtime import CapabilityDecision
 
 
@@ -1150,6 +1151,9 @@ def _capture_snapshot(
     launch_camera_path: str | None = None,
     preview_fps: int | None = None,
     render_scale: int = 1,
+    station_panorama: bool = False,
+    panorama_settings: PanoramaSettings | None = None,
+    station_height_m: float | None = None,
     dog_view_directory: Path | None = None,
     dog_camera_pitch_deg: float = 0.0,
     dog_camera_hfov_deg: float = DOG_HORIZONTAL_FOV_DEG,
@@ -1165,7 +1169,9 @@ def _capture_snapshot(
 
     from srb.cli.commands.agent_snapshot_render import (
         dog_front_camera,
+        panorama_cameras,
         save_snapshot_view,
+        save_station_panorama,
         snapshot_annotators,
         snapshot_history_frames,
     )
@@ -1247,6 +1253,25 @@ def _capture_snapshot(
                     or export_skeleton
                     or reprojection is not None,
                 )
+            )
+        panorama = None
+        if station_panorama and not preview:
+            from srb.cli.commands.agent_snapshot_panorama import StationPanorama
+
+            if panorama_settings is None or station_height_m is None:
+                raise ValueError(
+                    "Station views need camera settings and height above ground."
+                )
+            panorama = StationPanorama(
+                eye,
+                lookat,
+                (width, height),
+                render_scale,
+                settings=panorama_settings,
+                station_height_m=station_height_m,
+            )
+            panorama_views = views.enter_context(
+                panorama_cameras(sim_app, stage, panorama)
             )
         dog = None
         if dog_view_directory is not None:
@@ -1350,6 +1375,16 @@ def _capture_snapshot(
                 apollo_ascent=ascent,
                 writer=writer,
             )
+            if panorama is not None:
+                save_station_panorama(
+                    unwrapped.scene,
+                    out,
+                    panorama,
+                    panorama_views,
+                    save_masks=index == start,
+                    apollo_ascent=ascent,
+                    writer=writer,
+                )
             for view, directory in (
                 (dog, dog_view_directory),
                 (launch, output.parent / "launch_view"),

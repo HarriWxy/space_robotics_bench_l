@@ -10,18 +10,19 @@ terrain_cache: .cache/dog_pose_terrain
 
 # 机器人与运动。每组 360 帧，12 FPS，视频时长 30 秒。
 robot: lysd501
-dynamic_frames: 360     # 填 null 切换到静态距离和朝向采集。
+dynamic_frames: 360 #360*4=1440     # 填 null 切换到静态距离和朝向采集。
 fps: 12
 groups: 1
-seed: 49
+seed: 2349
 start_xy: [0, -7.5]     # 世界坐标，单位为米。填 null 由 seed 决定起点。
 motion_speed: 0.5       # 控制行进和步态速度，保持帧率不变。
 # distances: [2, 4, 6, 8]    # 静态采集距离，单位为米
 # yaws: [0, 90, 180, 270]    # 静态采集朝向，单位为度
 
-# 相机和图像。仅拍固定机位时，把 apollo_dog_view 改为 false。
+# 相机和图像。全景和狗载视角可独立启用，原固定机位始终保留。
 calibration: dog/camera_calibration_1920x1080.example.json
-apollo_dog_view: true
+station_panorama: false  # true 同步导出三相机全景 panorama/、俯视图 bev/ 及动态视频
+apollo_dog_view: false
 apollo_liftoff_s: null  # 填 16 在第 16 秒分离上升级，同时输出 launch_view 跟拍
 apollo_dust_strength: 1.0  # 0 关闭喷流扬尘和碎片，最大 3
 dog_camera_pitch: 12    # 度，正值朝上
@@ -68,6 +69,13 @@ scene:
     look_y_m: -3.90          # 注视点的世界 Y 坐标（米）。越负看得越远，原值 -3.47
     lander_offset_m: 3.9     # 着陆器在镜头后方的距离，过小会挡住镜头
 
+  panorama:                  # 三台相机共光心，左右各转 120°。仅 station_panorama 生效
+    horizontal_fov_deg: 120  # 单台水平视场角
+    vertical_fov_deg: 70     # 单台垂直视场角
+    pitch_up_deg: -55        # 负值向下。下俯 55° 时视场下边界到达正下方
+    bev_size_m: 20           # 俯视图覆盖的正方形边长，中心在机位正下方
+    bev_resolution_px: 1024  # 俯视图每边像素数，默认约 1.95 厘米/像素
+
   rocks:                     # 大块扫描岩石，仅用于显示。路线附近的岩石会隐藏
     seed: 17
     band_count: 205
@@ -77,7 +85,7 @@ scene:
     clearing_radius_m: 1.25
 
   ground:
-    seed: 17                 # 月壤起伏、撞击坑和合成纹理
+    seed: 34                 # 月壤起伏、撞击坑和合成纹理
     resolution_px: 8192      # 近景图集。48 米范围下约 5.86 毫米/像素
     base_gray: 120           # 近景与远景共用的灰度底色，0 到 255
     tint_rgb: [1.006, 1.0, 0.988]  # RGB 顺序，轻微暖灰
@@ -89,7 +97,7 @@ scene:
     apollo17_dom_strength: 0.85  # 从 dog/apollo17/ 读取 0.6 米正射图。0 关闭，1 最大
     mid_detail_strength: 0.8  # 中景月壤的明暗与法线，0 关闭，1 最强。只影响材质
     mid_relief_strength: 0.8  # 25～100 米内的合成起伏。改变地形和碰撞，乘以 ground_relief_strength
-    mid_rock_density: 0.06    # 中景扫描碎石，单位为颗/平方米。边缘渐疏，0 关闭，无碰撞
+    mid_rock_density: 0.10    # 中景扫描碎石，单位为颗/平方米。边缘渐疏，0 关闭，无碰撞
     distant_detail_strength: 0.75  # 远景图集的合成明暗和法线
 
     # 每行依次为水平尺度（米）、底色对比、起伏高度系数（米）。
@@ -107,7 +115,9 @@ scene:
     # 三种凹坑各自的目标密度，单位为每平方米数量
     soil_pits_per_m2: 4.5       # 厘米级浅痕，仅影响材质
     small_impacts_per_m2: 0.43  # 小撞击坑，可分辨的部分进入网格
-    soil_hollows_per_m2: 0.045  # 真实凹地，避开实测样本
+    soil_hollows_per_m2: 0.15  # 真实凹地，避开实测样本
+    crater_material_strength: 0.90  # 坑底细土、坑壁露头和坑缘碎屑的分区强度，0 关闭，1 最强
+    soil_variation_strength: 0.55   # 坑外的细土与粗砾斑块差异，0～1。两项都只影响外观
     grid_spacing_m: 0.125       # 全近景网格。间距越小，几何和碰撞成本越高
     patch_grid_spacing_m: 0.0625  # 仅在实测范围加密。null 或不小于上项时关闭
     patch_blend_m: 0.65      # 每块实测月壤向内过渡的宽度（米），上限为短边的 36%。0 恢复旧混合
@@ -135,7 +145,7 @@ scene:
 
     # 各行是 [平铺宽度（米）, 最大混合权重]。权重填 0 停用，缺包时跳过。
     materials:
-      ground_grey: [1.5, 0.32]        # 细土和微法线，宽度也决定细颗粒大小
+      ground_grey: [0.5, 0.32]        # 细土和微法线，宽度也决定细颗粒大小
       rocks_ground_09: [2.4, 0.76]   # 露出的岩层
       gravel_ground_01: [1.8, 0.18]  # 细土与岩层的过渡带
       river_small_rocks: [1.2, 0.08] # 仅叠加局部细法线和粗糙度

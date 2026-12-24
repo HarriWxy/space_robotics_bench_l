@@ -126,6 +126,7 @@ def test_workers_keep_parent_preset_after_file_changes(tmp_path, parse_cli):
         "scene:\n  ground:\n    layers: [[0.8, 0.052, 0.012]]\n"
         "    mid_detail_strength: 0.7\n    material_blend_m: 5.5\n"
         "    patch_blend_m: 0.6\n"
+        "    crater_material_strength: 0.9\n    soil_variation_strength: 0.65\n"
         "    mid_relief_strength: 0.65\n    mid_rock_density: 0.035\n"
         "    chips: {seed: 1234}\n  rocks: {plain_count: 42}\n"
         "  sun: {fixed: true, azimuth_deg: 24, intensity: 1500}\n"
@@ -149,6 +150,8 @@ def test_workers_keep_parent_preset_after_file_changes(tmp_path, parse_cli):
     assert worker.scene.ground.mid_rock_density == 0.035
     assert worker.scene.ground.material_blend_m == 5.5
     assert worker.scene.ground.patch_blend_m == 0.6
+    assert worker.scene.ground.crater_material_strength == 0.9
+    assert worker.scene.ground.soil_variation_strength == 0.65
     assert worker.scene.ground.chips.seed == 1234
     assert worker.scene.rocks.plain_count == 42
     assert worker.scene.sun.sample(123, 30, 0.8) == (24, 42, 1500)
@@ -169,6 +172,14 @@ def test_workers_keep_parent_preset_after_file_changes(tmp_path, parse_cli):
         ("scene: {ground: {mid_relief_strength: 1.1}}", "ground.mid_relief_strength"),
         ("scene: {ground: {mid_rock_density: -0.1}}", "ground.mid_rock_density"),
         ("scene: {ground: {patch_blend_m: -0.1}}", "ground.patch_blend_m"),
+        (
+            "scene: {ground: {crater_material_strength: 1.1}}",
+            "ground.crater_material_strength",
+        ),
+        (
+            "scene: {ground: {soil_variation_strength: -0.1}}",
+            "ground.soil_variation_strength",
+        ),
         ("scene: {ground: {material_blend_m: 0}}", "ground.material_blend_m"),
         ("scene: {ground: {material_blend_m: 24}}", "ground.material_blend_m"),
         ("scene: {ground: {layers: [[0, 0.2, 0.1]]}}", "ground.layers"),

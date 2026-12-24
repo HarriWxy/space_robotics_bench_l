@@ -6,7 +6,48 @@ import pytest
 
 from srb.cli.commands.agent_snapshot_gltf import GroundMaterial, _slopes
 from srb.cli.commands.agent_snapshot_measured import MeasuredGroundPatch
-from srb.cli.commands.agent_snapshot_regolith import add_soil_texture
+from srb.cli.commands.agent_snapshot_regolith import (
+    add_soil_texture,
+    blend_soil_zones,
+    crater_deposit,
+)
+from srb.cli.commands.agent_snapshot_settings import GroundSettings
+from srb.cli.commands.agent_snapshot_surface import _make_detail_maps
+
+
+def test_crater_zones_change_matched_channels_and_preserve_masked_soil():
+    y, x = np.mgrid[-128:128, -128:128].astype(np.float32)
+    radius = np.hypot(x, y) / 80
+    deposits = crater_deposit(radius, np.clip(0.5 + x / 80, 0, 1))
+    ground = GroundSettings(crater_material_strength=1)
+
+    def blend():
+        brightness = np.full_like(radius, 120)
+        roughness = np.full(radius.shape, 215, dtype=np.uint8)
+        material = np.full_like(radius, 0.5)
+        cover = material.copy()
+        fade = np.ones_like(radius)
+        fade[:80] = 0
+        zones = blend_soil_zones(
+            brightness, roughness, material, cover, deposits, fade, 0.01, ground
+        )
+        return zones, brightness, roughness, material, cover
+
+    result = blend()
+    for image, again, value in zip(
+        result, blend(), [0, 120, 215, 0.5, 0.5], strict=True
+    ):
+        np.testing.assert_array_equal(image, again)
+        np.testing.assert_array_equal(image[:80], value)
+    zones, brightness, roughness, material, cover = result
+    floor = radius < 0.3
+    rim = (radius > 0.85) & (radius < 1.2)
+    assert zones[floor].mean() < -0.8
+    assert zones[rim & (x > 0)].mean() > 2 * zones[rim & (x < 0)].mean()
+    for image in (brightness, material, cover):
+        assert image[floor].mean() < image[rim].mean()
+    assert roughness[floor].mean() > roughness[rim].mean()
+    assert np.all((cover >= 0) & (cover <= 1))
 
 
 def test_ground_normal_encoding_preserves_slope_and_zero_grade(tmp_path):
@@ -34,6 +75,39 @@ def _sample() -> MeasuredGroundPatch:
     y, x = np.mgrid[:320, :320].astype(np.float32) * 0.006
     pattern = 0.07 * np.sin(35 * x + 12 * y)
     return MeasuredGroundPatch(0.02 * pattern, 0.006, np.zeros(2), "test", 1 + pattern)
+
+
+def test_zoning_changes_three_optical_maps_but_neither_mesh_grid(monkeypatch):
+    from srb.cli.commands import agent_snapshot_fragments
+
+    monkeypatch.setattr(
+        agent_snapshot_fragments, "add_embedded_fragments", lambda *_: None
+    )
+
+    def bake(**settings):
+        return _make_detail_maps(
+            np.full((32, 32, 3), 120, np.uint8),
+            np.full((32, 32, 3), [255, 128, 128], np.uint8),
+            np.zeros(2),
+            np.ones(2),
+            patch_min_xy=(-12, -12),
+            patch_max_xy=(12, 12),
+            reference_style=True,
+            close_up=True,
+            measured_patch=_sample(),
+            ground_relief_strength=1,
+            ground=GroundSettings(
+                resolution_px=1024, patch_grid_spacing_m=0.0625, **settings
+            ),
+        )
+
+    original, heights, fine = bake()
+    for option in ("crater_material_strength", "soil_variation_strength"):
+        changed, grid, refinement = bake(**{option: 0.9})
+        np.testing.assert_array_equal(heights, grid)
+        np.testing.assert_array_equal(fine.delta_m, refinement.delta_m)
+        for before, after in zip(original, changed, strict=True):
+            assert not np.array_equal(before, after)
 
 
 def _texture(patches, strength=1.0, seed=5):

@@ -23,7 +23,12 @@ from srb.cli.commands.agent_snapshot_gltf import (
     fine_soil_grain,
 )
 from srb.cli.commands.agent_snapshot_ground_mesh import PatchRefinement
-from srb.cli.commands.agent_snapshot_regolith import add_soil_texture, texture_sources
+from srb.cli.commands.agent_snapshot_regolith import (
+    add_soil_texture,
+    blend_soil_zones,
+    crater_deposit,
+    texture_sources,
+)
 from srb.cli.commands.agent_snapshot_settings import (
     DEFAULT_SCENE,
     GroundSettings,
@@ -200,6 +205,26 @@ def _prepare_ground(
     ground_materials = (
         discover_ground_materials(settings=ground.materials) if close_up else ()
     )
+    # Only landmarks accepted by the geometry pass may leave a material footprint.
+    relief_info = {"strength": ground_relief_strength}
+    landmarks = deposits = None
+    if prominent_craters:
+        cells = _ground_cells(patch_max[0] - patch_min[0], ground)
+        landmarks = np.zeros((cells + 1, cells + 1), np.float32)
+        if ground.crater_material_strength:
+            deposits = np.zeros_like(landmarks)
+        relief_info["synthetic_craters"] = _add_prominent_craters(
+            landmarks,
+            patch_min,
+            patch_max,
+            patches,
+            ground_relief_strength,
+            ground,
+            deposits=deposits,
+        )
+        relief_info["skipped_craters"] = len(ground.craters) - len(
+            relief_info["synthetic_craters"]
+        )
     detail_maps, height_grid, refinement = _make_detail_maps(
         *source_maps,
         uv_min,
@@ -211,11 +236,11 @@ def _prepare_ground(
         measured_patch=patches,
         ortho=ortho,
         ground_materials=ground_materials,
+        landmark_deposits=deposits,
         ground=ground,
         ground_grain_strength=ground_grain_strength,
         ground_relief_strength=ground_relief_strength if close_up else 0.0,
     )
-    relief_info = {"strength": ground_relief_strength}
     if height_grid is not None:
         from srb.cli.commands.agent_snapshot_ground_mesh import displace_ground_mesh
 
@@ -228,18 +253,8 @@ def _prepare_ground(
                 ground.edge_fade_m,
                 patches,
             )
-        if prominent_craters:
-            relief_info["synthetic_craters"] = _add_prominent_craters(
-                height_grid,
-                patch_min,
-                patch_max,
-                patches,
-                ground_relief_strength,
-                ground,
-            )
-            relief_info["skipped_craters"] = len(ground.craters) - len(
-                relief_info["synthetic_craters"]
-            )
+        if landmarks is not None:
+            height_grid += landmarks
         relief_info.update(
             displace_ground_mesh(
                 mesh,
@@ -607,6 +622,15 @@ def _author_surface_detail(
                 "visual_only": True,
                 "blend_width_m": ground.patch_blend_m,
                 "method": "rounded world-space masks, equal-power fine detail",
+            }
+        if ground.crater_material_strength or ground.soil_variation_strength:
+            metadata["style_version"] = 17
+            metadata["soil_zones"] = {
+                "visual_only": True,
+                "crater_strength": ground.crater_material_strength,
+                "plain_strength": ground.soil_variation_strength,
+                "method": "synthetic dust, broken wall outcrops and ejecta on the near atlas",
+                "seed": ground.seed + 11,
             }
         metadata["roughness"] = (
             (folder / "roughness.png").relative_to(output).as_posix()
@@ -997,6 +1021,7 @@ def _make_detail_maps(
     ortho: ApolloOrtho | None = None,
     ground_relief_strength: float = 0.0,
     ground_materials: tuple[GroundMaterial, ...] = (),
+    landmark_deposits: np.ndarray | None = None,
     ground: GroundSettings = DEFAULT_SCENE.ground,
     ground_grain_strength: float = 1.0,
 ) -> tuple[tuple[np.ndarray, ...], np.ndarray | None, PatchRefinement | None]:
@@ -1057,6 +1082,7 @@ def _make_detail_maps(
     texel_size_m = patch_width_m / ground.resolution_px
     band = None
     roughness = None
+    hollows = deposits = fade = None
     if close_up:
         from srb.cli.commands.agent_snapshot_gravel import (
             gravel_band_weight,
@@ -1082,13 +1108,44 @@ def _make_detail_maps(
         # Fine dust has little intrinsic contrast. Broken material has more
         # grain-to-grain variation even at the same illumination.
         color += (0.012 + 0.053 * band) * noise(0.018)
+        # Stamp the hollows once on the vertex grid. Only the signed deposits
+        # enter shading here. The mesh receives the heights after slope removal.
+        cells = _ground_cells(patch_width_m, ground)
+        shape = (cells + 1, cells + 1)
+        if ground_relief_strength > 0:
+            hollows = np.zeros(shape, np.float32)
+            mesh_deposits = (
+                np.zeros_like(hollows) if ground.crater_material_strength else None
+            )
+            fade = _add_soil_hollows(
+                hollows,
+                patch_min_xy,
+                patch_max_xy,
+                patches,
+                ground_relief_strength,
+                ground,
+                deposits=mesh_deposits,
+            )
+            if mesh_deposits is not None:
+                if landmark_deposits is not None:
+                    mesh_deposits += landmark_deposits
+                deposits = _grid_to_texels(mesh_deposits, ground.resolution_px)
+        elif ground.crater_material_strength:
+            deposits = np.zeros_like(color)
     if reference_style:
         # Broken rock occurs in patches and along exposed sections of crater rims.
         gravel = np.clip(1.8 * (noise(6.4) - 0.10), 0.0, 1.0)
         if band is not None:
             np.maximum(0.20 * gravel, band, out=gravel)
         _add_crater_relief(
-            relief, color, gravel, rng, texel_size_m, near_field=close_up, ground=ground
+            relief,
+            color,
+            gravel,
+            rng,
+            texel_size_m,
+            near_field=close_up,
+            ground=ground,
+            deposits=deposits,
         )
         if band is not None:
             from srb.cli.commands.agent_snapshot_fragments import add_embedded_fragments
@@ -1104,8 +1161,7 @@ def _make_detail_maps(
                 texel_size_m,
                 np.random.default_rng(ground.seed + 3),
             )
-            # A single material transitions from powder to exposed mineral.
-            # Keep both rough; the roughness map is linear (raw) in USD and MDL.
+            # The roughness map is linear (raw) in USD and MDL.
             roughness = np.rint(237.0 - 35.0 * gravel).astype(np.uint8)
         if fine_soil_relief is not None:
             # This layer already contributes at unit strength. Use the raw
@@ -1156,6 +1212,7 @@ def _make_detail_maps(
             )
             coarse_gray = cv2.resize(coarse_gray, color.shape[::-1])
         brightness = (base + np.clip(0.45 * coarse_gray, -10, 10)) * color
+        zones = None
         if band is not None:
             # Sample the metre-scale dust cover on a coarser grid. The same
             # field thins the visual fragments on the actual mesh.
@@ -1184,6 +1241,27 @@ def _make_detail_maps(
             exposed = np.clip((rise - 0.015) / 0.080, 0.0, 1.0)
             material_band = np.maximum(band, (0.20 + 0.60 * exposed) * cover)
             brightness += 12.0 * (cover - 0.5) + 9.0 * (material_band - band)
+            np.maximum(cover, band, out=cover)
+            if deposits is not None or ground.soil_variation_strength:
+                if fade is None:
+                    _, _, fade = _synthetic_relief_grid(
+                        shape,
+                        patch_min_xy,
+                        patch_max_xy,
+                        ground.edge_fade_m,
+                        patches,
+                        survey_fade_m=0.5,
+                    )
+                zones = blend_soil_zones(
+                    brightness,
+                    roughness,
+                    material_band,
+                    cover,
+                    deposits,
+                    _grid_to_texels(fade, ground.resolution_px),
+                    texel_size_m,
+                    ground,
+                )
             blend_ground_materials(
                 ground_materials,
                 brightness,
@@ -1194,7 +1272,6 @@ def _make_detail_maps(
                 patch_min_xy[0],
                 patch_max_xy[1],
             )
-            np.maximum(cover, band, out=cover)
             add_soil_texture(
                 patches,
                 brightness,
@@ -1221,9 +1298,13 @@ def _make_detail_maps(
                 tints.append(tint)
         gains = ground.tint_rgb[::-1] if close_up else (0.975, 0.995, 1.01)
         for channel, gain in enumerate(gains):  # BGR
-            detailed_albedo[..., channel] = np.clip(
-                brightness * gain + 0.5, 0, 255
-            ).astype(np.uint8)
+            # Slightly cooler fines and warmer rock. Never colour a measured footprint.
+            value = brightness * gain
+            if zones is not None:
+                value *= 1 + (-0.030, 0.0, 0.022)[channel] * zones
+            detailed_albedo[..., channel] = np.clip(value + 0.5, 0, 255).astype(
+                np.uint8
+            )
         for tint in tints:
             tint.apply(detailed_albedo)
     else:
@@ -1235,7 +1316,7 @@ def _make_detail_maps(
     # OpenCV decodes BGR. Keep this channel order when adding relief normals.
     height_grid = None
     refinement = None
-    if close_up and ground_relief_strength > 0:
+    if hollows is not None:
         height_grid, refinement = _split_ground_relief(
             relief,
             (dh_drow, dh_dx),
@@ -1246,14 +1327,7 @@ def _make_detail_maps(
             patch_max_xy,
             patches,
         )
-        _add_soil_hollows(
-            height_grid,
-            patch_min_xy,
-            patch_max_xy,
-            patches,
-            ground_relief_strength,
-            ground,
-        )
+        height_grid += hollows
     detailed_normal = _crop_texture(normal, uv_min, uv_max, ground.resolution_px)
     _apply_slopes(detailed_normal, dh_drow, dh_dx)
     images = (detailed_albedo, detailed_normal)
@@ -1274,6 +1348,24 @@ def _apply_slopes(
         detailed_normal[..., channel] = np.clip(
             (component / length + 1.0) * 127.5 + 0.5, 0, 255
         ).astype(np.uint8)
+
+
+def _ground_cells(width_m: float, ground: GroundSettings) -> int:
+    return max(2, round(width_m / ground.grid_spacing_m))
+
+
+def _grid_to_texels(grid: np.ndarray, n: int) -> np.ndarray:
+    """Interpolate vertex samples at north-first atlas texel centres."""
+    import cv2
+
+    scale = (grid.shape[0] - 1) / n
+    return cv2.warpAffine(
+        grid,
+        np.float32([[scale, 0, 0.5 * scale], [0, scale, 0.5 * scale]]),
+        (n, n),
+        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
 
 
 def _split_ground_relief(
@@ -1309,20 +1401,12 @@ def _split_ground_relief(
     def remove_slopes(grid: np.ndarray) -> None:
         # Row zero faces north both in the normals and in the height field.
         cells = grid.shape[0] - 1
-        scale = cells / n
-        transform = np.float32([[scale, 0, 0.5 * scale], [0, scale, 0.5 * scale]])
         for target, slope in zip(
             slopes, np.gradient(grid, width_m / cells), strict=True
         ):
-            target -= cv2.warpAffine(
-                slope,
-                transform,
-                (n, n),
-                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                borderMode=cv2.BORDER_REPLICATE,
-            )
+            target -= _grid_to_texels(slope, n)
 
-    cells = max(2, round(width_m / ground.grid_spacing_m))
+    cells = _ground_cells(width_m, ground)
     grid = vertex_grid(cells)
     remove_slopes(grid)
     local = ground.patch_grid_spacing_m
@@ -1351,7 +1435,7 @@ def _split_ground_relief(
 
 
 def _synthetic_relief_grid(
-    heights: np.ndarray,
+    shape: tuple[int, int],
     low: tuple[float, float],
     high: tuple[float, float],
     edge_fade_m: float,
@@ -1359,8 +1443,8 @@ def _synthetic_relief_grid(
     survey_fade_m: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """World XY and a smooth mask protecting the atlas edge and survey sites."""
-    x = np.linspace(low[0], high[0], heights.shape[1], dtype=np.float32)[None, :]
-    y = np.linspace(high[1], low[1], heights.shape[0], dtype=np.float32)[:, None]
+    x = np.linspace(low[0], high[0], shape[1], dtype=np.float32)[None, :]
+    y = np.linspace(high[1], low[1], shape[0], dtype=np.float32)[:, None]
     edge_distance = np.minimum(
         np.minimum(x - low[0], high[0] - x), np.minimum(y - low[1], high[1] - y)
     )
@@ -1368,8 +1452,8 @@ def _synthetic_relief_grid(
     # Keep a grid cell's diagonal clear around survey edges so bilinear
     # sampling cannot lift or excavate the measured soil.
     margin = np.hypot(
-        (high[0] - low[0]) / (heights.shape[1] - 1),
-        (high[1] - low[1]) / (heights.shape[0] - 1),
+        (high[0] - low[0]) / (shape[1] - 1),
+        (high[1] - low[1]) / (shape[0] - 1),
     )
     for patch in patches:
         (west, south), (east, north) = patch.bounds
@@ -1391,7 +1475,7 @@ def _add_foothills(
 ) -> list[dict]:
     """Raise two curving spurs around the station's open valley floor, in world metres."""
     x, y, fade = _synthetic_relief_grid(
-        heights, low, high, edge_fade_m, patches, survey_fade_m=4.0
+        heights.shape, low, high, edge_fade_m, patches, survey_fade_m=4.0
     )
     foothills = []
     # Centre, bearing east of north, half length, half width, crest rise and bend.
@@ -1427,8 +1511,10 @@ def _add_soil_hollows(
     patches: Sequence[MeasuredGroundPatch],
     strength: float,
     ground: GroundSettings,
-) -> None:
-    """Add irregular bowls and broken rims directly to the unmeasured soil geometry."""
+    *,
+    deposits: np.ndarray | None = None,
+) -> np.ndarray:
+    """Stamp mesh hollows and return the survey and edge fade for their material."""
     rng = np.random.default_rng(ground.seed + 4)
     width = high[0] - low[0]
     spacing = width / (heights.shape[1] - 1)
@@ -1444,12 +1530,14 @@ def _add_soil_hollows(
         radii,
         degraded=True,
         depth_range=(0.14, 0.27),
+        deposits=deposits,
     )
 
     _, _, weight = _synthetic_relief_grid(
-        heights, low, high, ground.edge_fade_m, patches, survey_fade_m=0.5
+        heights.shape, low, high, ground.edge_fade_m, patches, survey_fade_m=0.5
     )
     heights += strength * hollows * weight
+    return weight
 
 
 def _add_prominent_craters(
@@ -1459,6 +1547,8 @@ def _add_prominent_craters(
     patches: Sequence[MeasuredGroundPatch],
     strength: float,
     ground: GroundSettings = DEFAULT_SCENE.ground,
+    *,
+    deposits: np.ndarray | None = None,
 ) -> list[dict]:
     """Sculpt a few fixed landmarks in the Apollo station's near field, in metres."""
     x = np.linspace(low[0], high[0], heights.shape[1], dtype=np.float32)[None, :]
@@ -1483,9 +1573,14 @@ def _add_prominent_craters(
         distance = radial_m / (radius * outline)
         bowl = np.maximum(1.0 - distance**2, 0.0) ** 1.5
         lip = np.exp(-(((distance - 1.0) / 0.19) ** 2))
-        lip *= 0.76 + 0.24 * np.cos(3 * angle + phase)
+        exposed = 0.76 + 0.24 * np.cos(3 * angle + phase)
+        lip *= exposed
         offset = depth * strength * (0.32 * lip - bowl)
         heights += np.where(radial_m < extent, offset, 0.0)
+        if deposits is not None:
+            deposits += np.where(
+                radial_m < extent, crater_deposit(distance, exposed), 0.0
+            )
         placed.append(
             {
                 "center_xy_m": [cx, cy],
@@ -1569,6 +1664,7 @@ def _add_crater_relief(
     *,
     near_field: bool = False,
     ground: GroundSettings = DEFAULT_SCENE.ground,
+    deposits: np.ndarray | None = None,
 ) -> None:
     """Stamp shallow bowls and discontinuous ejecta into the material maps."""
     width_m = relief.shape[1] * texel_size_m
@@ -1588,9 +1684,16 @@ def _add_crater_relief(
         u = impact_rng.random(round(ground.small_impacts_per_m2 * area))
         small_radii = 0.075 / (1.0 - u * (1.0 - 0.075 / 0.48))
         _stamp_craters(
-            relief, color, gravel, impact_rng, texel_size_m, small_radii, degraded=True
+            relief,
+            color,
+            gravel,
+            impact_rng,
+            texel_size_m,
+            small_radii,
+            degraded=True,
+            deposits=deposits,
         )
-    _stamp_craters(relief, color, gravel, rng, texel_size_m, radii_m)
+    _stamp_craters(relief, color, gravel, rng, texel_size_m, radii_m, deposits=deposits)
 
 
 def _stamp_craters(
@@ -1603,6 +1706,7 @@ def _stamp_craters(
     *,
     degraded: bool = False,
     depth_range: tuple[float, float] = (0.055, 0.14),
+    deposits: np.ndarray | None = None,
 ) -> None:
     for radius_m in radii_m:
         radius_px = radius_m / texel_size_m
@@ -1624,6 +1728,7 @@ def _stamp_craters(
         ejecta = exposed * np.exp(-np.square((distance - 1.08) / 0.24))
         region = np.s_[row - border : row + border + 1, col - border : col + border + 1]
         depth = rng.uniform(*depth_range)
+        freshness = 1.0
         if degraded:
             # An infilled floor and an incomplete lip leave a shallow hollow.
             # Relief casts the directional shading; ejecta has a subtle,
@@ -1633,6 +1738,8 @@ def _stamp_craters(
             depth *= freshness
             ejecta *= freshness
         relief[region] += radius_m * depth * (0.42 * rim * exposed - bowl)
+        if deposits is not None:
+            deposits[region] += freshness * crater_deposit(distance, exposed)
         if color is not None:
             color[region] += 0.11 * ejecta
         if gravel is not None:

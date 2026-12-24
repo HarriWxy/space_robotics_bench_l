@@ -1,4 +1,4 @@
-"""Capture calibrated quadruped images with optional dog and Apollo launch views."""
+"""Capture calibrated quadruped images with optional panorama, dog and launch views."""
 
 from __future__ import annotations
 
@@ -26,7 +26,10 @@ _CAPTURE_FILE = re.compile(
     r"(?:frame(?:_[0-9]{6,})?|overview)\.(?:png|pose\.json|skeleton\.png)|manifest\.json"
 )
 _GROUP_DIR = re.compile(r"group_[0-9]{3,}")
-_DOG_VIEW_FILE = re.compile(r"frame(?:_[0-9]{6,})?\.(?:png|pose\.json)")
+_VIEW_FILE = re.compile(r"frame(?:_[0-9]{6,})?\.(?:png|pose\.json)")
+_MASK_VIEWS = ("panorama", "bev")
+_MANIFEST_VIEWS = ("launch_view", *_MASK_VIEWS)
+_VIDEO_VIEWS = ("fixed_view", "dog_view", *_MANIFEST_VIEWS)
 
 
 def _capture_options(
@@ -240,6 +243,20 @@ def _parse_args() -> argparse.Namespace:
         "--lunar-overview",
         action="store_true",
         help="Render a wide lunar scene with a lander and the robot.",
+    )
+    panorama = parser.add_mutually_exclusive_group()
+    panorama.add_argument(
+        "--station-panorama",
+        action="store_true",
+        help="Also stitch three synchronized cameras 120 degrees apart at the fixed "
+        "station into a 360-degree panorama and a ground-plane bird's-eye view. "
+        "Preview uses the original camera.",
+    )
+    panorama.add_argument(
+        "--no-station-panorama",
+        dest="station_panorama",
+        action="store_false",
+        help="Disable panorama and bird's-eye capture for this run.",
     )
     parser.add_argument(
         "--apollo-dog-view",
@@ -534,6 +551,8 @@ def _parse_args() -> argparse.Namespace:
         parser.error("--lunar-overview captures a single scene")
     if args.apollo_dog_view and args.lunar_overview:
         parser.error("--apollo-dog-view requires --calibration")
+    if args.station_panorama and args.lunar_overview:
+        parser.error("--station-panorama requires --calibration")
     if args.apollo_liftoff_s is not None:
         if not args.apollo_dog_view or not args.dynamic_frames:
             parser.error(
@@ -560,12 +579,12 @@ def _parse_args() -> argparse.Namespace:
     elif not 0.0 < args.dog_camera_hfov < 180.0:
         parser.error("--dog-camera-hfov must be between 0 and 180 degrees (exclusive)")
     if (
-        args.apollo_dog_view
+        (args.apollo_dog_view or args.station_panorama)
         and args.dynamic_frames
         and not args.preview
         and shutil.which("ffmpeg") is None
     ):
-        parser.error("ffmpeg is required to save the two --apollo-dog-view videos")
+        parser.error("ffmpeg is required for dynamic dog or station panorama videos")
     if args.dynamic_frames is None and (args.groups != 1 or args.start_xy is not None):
         parser.error("--groups and --start-xy require --dynamic-frames")
     if args.motion_speed is None:
@@ -665,6 +684,18 @@ def _print_config(args: argparse.Namespace) -> None:
         stand = yaml.safe_load(_STAND_CONFIG.read_text(encoding="utf-8"))
         report["stand_scenery"] = stand.get("env", {}).get("scenery", {})
     if args.calibration:
+        if args.station_panorama:
+            from srb.cli.commands.agent_snapshot_panorama import (
+                bev_metadata,
+                panorama_metadata,
+            )
+
+            report["panorama_geometry"] = panorama_metadata(
+                args.calibration.image_size, args.scene.panorama
+            )
+            report["bev_geometry"] = bev_metadata(
+                args.scene.panorama, args.scene.station.height_m
+            )
         scene = args.scene.model_dump(mode="json")
         if not args.reference_surface:
             scene.pop("ground")
@@ -726,42 +757,52 @@ def _previous_capture_files(output: Path) -> set[Path]:
             files.update(
                 path.relative_to(output)
                 for path in dog_view.iterdir()
-                if _DOG_VIEW_FILE.fullmatch(path.name)
+                if _VIEW_FILE.fullmatch(path.name)
                 and (path.is_file() or path.is_symlink())
             )
-        # Preserve custom launch images and videos absent from the old manifest.
+        # Preserve custom images and videos absent from the old manifest.
         manifest = folder / "manifest.json"
-        if manifest.is_file() and not manifest.is_symlink():
+        if not manifest.is_symlink() and manifest.is_file():
             try:
                 metadata = json.loads(manifest.read_text(encoding="utf-8"))
             except (ValueError, OSError):
                 continue
             if not isinstance(metadata, dict):
                 continue
-            launch = folder / "launch_view"
             samples = metadata.get("samples")
-            if (
-                isinstance(samples, list)
-                and launch.is_dir()
-                and not launch.is_symlink()
-            ):
+            for view in _MANIFEST_VIEWS:
+                directory = folder / view
+                if directory.is_symlink() or not directory.is_dir():
+                    continue
+                if view in _MASK_VIEWS:
+                    settings = metadata.get(f"station_{view}")
+                    mask = directory / "valid.png"
+                    if (
+                        isinstance(settings, dict)
+                        and settings.get("valid_mask") == f"{view}/valid.png"
+                        and (mask.is_symlink() or mask.is_file())
+                    ):
+                        files.add(mask.relative_to(output))
+                if not isinstance(samples, list):
+                    continue
                 for sample in samples:
                     if not isinstance(sample, dict):
                         continue
-                    for key in ("launch_view_pose", "launch_view_image"):
+                    for key in (f"{view}_pose", f"{view}_image"):
                         name = sample.get(key)
-                        if isinstance(name, str) and re.fullmatch(
-                            r"launch_view/frame_[0-9]{6,}\.(png|pose\.json)", name
-                        ):
-                            path = folder / name
-                            if path.is_file() or path.is_symlink():
-                                files.add(path.relative_to(output))
+                        if not isinstance(name, str) or not name.startswith(f"{view}/"):
+                            continue
+                        if not _VIEW_FILE.fullmatch(name[len(view) + 1 :]):
+                            continue
+                        path = folder / name
+                        if path.is_symlink() or path.is_file():
+                            files.add(path.relative_to(output))
             videos = metadata.get("videos")
             if isinstance(videos, dict):
-                for view in ("fixed_view", "dog_view", "launch_view"):
+                for view in _VIDEO_VIEWS:
                     path = folder / f"{view}.mp4"
                     if videos.get(view) == path.name and (
-                        path.is_file() or path.is_symlink()
+                        path.is_symlink() or path.is_file()
                     ):
                         files.add(path.relative_to(output))
     surface = output / "surface_detail"
@@ -793,18 +834,19 @@ def _replace_capture(
     }
     if not rendered:
         raise RuntimeError("No capture files were produced.")
-    for folder in {output / parent for path in rendered for parent in path.parents}:
+    folders = {output / parent for path in rendered for parent in path.parents}
+    for folder in sorted(folders, key=lambda p: len(p.parts)):
         if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
             raise ValueError(f"Capture output requires a directory: {folder}")
     for path in rendered:
         target = output / path
         if (
             (
-                path.name in ("fixed_view.mp4", "dog_view.mp4", "launch_view.mp4")
-                or path.parent.name == "launch_view"
+                (path.suffix == ".mp4" and path.stem in _VIDEO_VIEWS)
+                or path.parent.name in _MANIFEST_VIEWS
             )
             and path not in previous
-            and (target.exists() or target.is_symlink())
+            and (target.is_symlink() or target.exists())
         ):
             raise FileExistsError(
                 f"An existing file is not listed in the previous capture manifest: {target}"
@@ -826,7 +868,7 @@ def _replace_capture(
     try:
         for path in sorted(previous | rendered):
             target = output / path
-            if target.exists() or target.is_symlink():
+            if target.is_symlink() or target.exists():
                 saved = backup / path
                 saved.parent.mkdir(parents=True, exist_ok=True)
                 target.replace(saved)
@@ -1039,6 +1081,7 @@ def _run_collection(
                     export_skeleton=args.export_skeleton,
                     render_scale=args.render_scale,
                     surface_detail=surface_detail,
+                    station_panorama=args.station_panorama,
                     apollo_dog_view=args.apollo_dog_view,
                     dog_camera_pitch_deg=args.dog_camera_pitch,
                     dog_camera_hfov_deg=args.dog_camera_hfov,
@@ -1082,6 +1125,7 @@ def _run_collection(
                         export_skeleton=args.export_skeleton,
                         render_scale=args.render_scale,
                         surface_detail=surface_detail,
+                        station_panorama=args.station_panorama,
                         apollo_dog_view=args.apollo_dog_view,
                         apollo_liftoff_s=args.apollo_liftoff_s,
                         apollo_dust_strength=args.apollo_dust_strength,

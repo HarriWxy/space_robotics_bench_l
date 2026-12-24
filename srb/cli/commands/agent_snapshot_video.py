@@ -1,4 +1,4 @@
-"""Encode synchronized fixed, dog-mounted and optional launch camera captures."""
+"""Encode synchronized fixed, panoramic, bird's-eye, dog-mounted and launch views."""
 
 from __future__ import annotations
 
@@ -22,9 +22,11 @@ def encode_paired_videos(
         raise ValueError(
             "Paired videos require a positive frame rate and at least one sample."
         )
-    views = {"fixed_view": "image", "dog_view": "dog_view_image"}
-    if "launch_view_image" in samples[0]:
-        views["launch_view"] = "launch_view_image"
+    views = {"fixed_view": "image"}
+    for view in ("panorama", "bev", "dog_view", "launch_view"):
+        key = f"{view}_image"
+        if key in samples[0]:
+            views[view] = key
     filenames = {view: f"{view}.mp4" for view in views}
     for filename in filenames.values():
         if os.path.lexists(output / filename):

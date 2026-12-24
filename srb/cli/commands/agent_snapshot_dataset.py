@@ -141,6 +141,7 @@ def _capture_fixed_dataset(
     apollo_dog_view: bool,
     dog_camera_pitch_deg: float,
     dog_camera_hfov_deg: float,
+    station_panorama: bool = False,
     sequence_metadata: dict | None = None,
     apollo_liftoff_s: float | None = None,
     apollo_dust_strength: float = 1.0,
@@ -215,6 +216,9 @@ def _capture_fixed_dataset(
             launch_camera_path=launch.camera_path if launch is not None else None,
             preview_fps=fps if launch is not None else None,
             render_scale=render_scale,
+            station_panorama=station_panorama,
+            panorama_settings=scene.panorama,
+            station_height_m=scene.station.height_m,
             dog_view_directory=output / "dog_view" if apollo_dog_view else None,
             dog_camera_pitch_deg=dog_camera_pitch_deg,
             dog_camera_hfov_deg=dog_camera_hfov_deg,
@@ -226,16 +230,20 @@ def _capture_fixed_dataset(
     if preview:
         return
 
+    views = []
+    if station_panorama:
+        views.extend(("panorama", "bev"))
+    if apollo_dog_view:
+        views.append("dog_view")
+    if launch is not None:
+        views.append("launch_view")
     for sample in samples:
         with (output / sample["pose"]).open(encoding="utf-8") as handle:
             position = json.load(handle)["robots"][0]["position_world_m"]
         sample["horizontal_distance_m"] = hypot(*position[:2])
-        if apollo_dog_view:
-            sample["dog_view_image"] = f"dog_view/{sample['image']}"
-            sample["dog_view_pose"] = f"dog_view/{sample['pose']}"
-        if launch is not None:
-            sample["launch_view_image"] = f"launch_view/{sample['image']}"
-            sample["launch_view_pose"] = f"launch_view/{sample['pose']}"
+        for view in views:
+            sample[f"{view}_image"] = f"{view}/{sample['image']}"
+            sample[f"{view}_pose"] = f"{view}/{sample['pose']}"
     manifest = {
         "robot_model": env.unwrapped.cfg._robot.name(),
         "camera_height_above_local_ground_m": scene.station.height_m,
@@ -249,6 +257,16 @@ def _capture_fixed_dataset(
     }
     if sequence_metadata is not None:
         manifest["sequence"] = sequence_metadata
+    if station_panorama:
+        from srb.cli.commands.agent_snapshot_panorama import (
+            bev_metadata,
+            panorama_metadata,
+        )
+
+        manifest["station_panorama"] = panorama_metadata(
+            calibration.image_size, scene.panorama
+        )
+        manifest["station_bev"] = bev_metadata(scene.panorama, scene.station.height_m)
     if apollo_dog_view:
         mount = env.unwrapped.cfg._robot.sensor_cfgs["cam_front"].offset
         width, height = calibration.image_size
@@ -265,12 +283,12 @@ def _capture_fixed_dataset(
         }
         if dog_camera_pitch_deg == 0.0:
             manifest["dog_camera"]["forward_axis_in_base"] = "+X"
-        if sequence_metadata is not None and frame_range is None:
-            from srb.cli.commands.agent_snapshot_video import encode_paired_videos
+    if views and sequence_metadata is not None and frame_range is None:
+        from srb.cli.commands.agent_snapshot_video import encode_paired_videos
 
-            manifest["videos"] = encode_paired_videos(
-                output, sequence_metadata["fps"], samples
-            )
+        manifest["videos"] = encode_paired_videos(
+            output, sequence_metadata["fps"], samples
+        )
     (output / "manifest.json").write_text(
         json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
@@ -290,6 +308,7 @@ def collect_dog_pose_dataset(
     export_skeleton: bool = True,
     render_scale: int = 1,
     surface_detail: dict | None = None,
+    station_panorama: bool = False,
     apollo_dog_view: bool = False,
     dog_camera_pitch_deg: float = 0.0,
     dog_camera_hfov_deg: float = DOG_HORIZONTAL_FOV_DEG,
@@ -381,6 +400,7 @@ def collect_dog_pose_dataset(
         rock_clearings=[
             (0.0, -distance, scene.rocks.clearing_radius_m) for distance in ground_z
         ],
+        station_panorama=station_panorama,
         apollo_dog_view=apollo_dog_view,
         dog_camera_pitch_deg=dog_camera_pitch_deg,
         dog_camera_hfov_deg=dog_camera_hfov_deg,
@@ -405,6 +425,7 @@ def collect_dog_pose_sequence(
     export_skeleton: bool = True,
     render_scale: int = 1,
     surface_detail: dict | None = None,
+    station_panorama: bool = False,
     apollo_dog_view: bool = False,
     apollo_liftoff_s: float | None = None,
     apollo_dust_strength: float = 1.0,
@@ -535,6 +556,7 @@ def collect_dog_pose_sequence(
         render_scale=render_scale,
         surface_detail=surface_detail,
         rock_clearings=rock_clearings,
+        station_panorama=station_panorama,
         apollo_dog_view=apollo_dog_view,
         dog_camera_pitch_deg=dog_camera_pitch_deg,
         dog_camera_hfov_deg=dog_camera_hfov_deg,
